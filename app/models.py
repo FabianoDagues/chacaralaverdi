@@ -1,4 +1,4 @@
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from decimal import Decimal
 from sqlalchemy import String, Integer, Boolean, Date, DateTime, ForeignKey, Numeric, Text, UniqueConstraint, LargeBinary
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -7,6 +7,9 @@ from .db import Base
 
 class Company(Base):
     __tablename__ = 'companies'
+    cutoff_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    cutoff_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    delivery_select: Mapped[bool] = mapped_column(Boolean, default=False)
     id: Mapped[int] = mapped_column(primary_key=True)
     legal_name: Mapped[str] = mapped_column(String(180), default='Minha Horta')
     trade_name: Mapped[str] = mapped_column(String(180), default='Minha Horta')
@@ -18,10 +21,6 @@ class Company(Base):
     city: Mapped[str | None] = mapped_column(String(100), nullable=True)
     state: Mapped[str | None] = mapped_column(String(2), nullable=True)
     zip_code: Mapped[str | None] = mapped_column(String(15), nullable=True)
-    self_registration_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    self_registration_code_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    self_registration_requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
-    self_registration_payment_terms_days: Mapped[int] = mapped_column(Integer, default=7)
     logo_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     logo_content_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -98,6 +97,20 @@ class Availability(Base):
 
 class Order(Base):
     __tablename__ = 'orders'
+    print_revision: Mapped[int] = mapped_column(Integer, default=1, server_default='1')
+    confirmed_revision: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
+
+    @property
+    def print_status(self):
+        if not self.confirmed_revision:
+            return 'Novo'
+        return 'Alterado' if self.confirmed_revision < self.print_revision else 'Confirmado'
+
+
+    @property
+    def reference_date(self):
+        return self.delivery_date - timedelta(days=1)
+
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), default=1)
     number: Mapped[str] = mapped_column(String(40), unique=True, index=True)
