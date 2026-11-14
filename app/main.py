@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import base64
 from itsdangerous import URLSafeSerializer, BadSignature
 import smtplib
 import asyncio
@@ -32,6 +33,7 @@ from .models import (Company, User, Product, Client, Availability, Order, OrderI
     Receipt, ReceiptItem, ReminderSettings, ReminderLog)
 from .security import hash_password, verify_password, generate_reset_token, hash_token
 from .utils import now_local, today_local, tomorrow_local, brl, qty, parse_decimal, whatsapp_link
+from .pdf_reports import generate_romaneios_pdf
 
 BASE_DIR = Path(__file__).resolve().parent
 app = FastAPI(title=APP_NAME)
@@ -48,6 +50,33 @@ def parse_date(value: str | None, default: date | None = None):
         return date.fromisoformat(value)
     except ValueError:
         return default
+
+
+def parse_optional_integer(value: str | None):
+    """Converte estoque opcional para inteiro não negativo; vazio significa sem limite."""
+    raw = (value or '').strip()
+    if not raw:
+        return None
+    number = parse_decimal(raw)
+    if number < 0 or number != number.to_integral_value():
+        raise ValueError('O estoque deve ser informado em unidades inteiras (0, 1, 2, 3...).')
+    return number.to_integral_value()
+
+
+def reserved_by_product(db: Session, company_id: int, delivery_date: date, exclude_order_id: int | None = None):
+    stmt = (
+        select(OrderItem.product_id, func.coalesce(func.sum(OrderItem.quantity), 0))
+        .join(Order, OrderItem.order_id == Order.id)
+        .where(
+            Order.company_id == company_id,
+            Order.delivery_date == delivery_date,
+            Order.status == 'SUBMITTED',
+        )
+        .group_by(OrderItem.product_id)
+    )
+    if exclude_order_id:
+        stmt = stmt.where(Order.id != exclude_order_id)
+    return {product_id: Decimal(total or 0) for product_id, total in db.execute(stmt).all()}
 
 
 def flash(request: Request, message: str, kind: str = 'success'):
@@ -194,11 +223,23 @@ def ensure_schema_updates():
         for name, initial in [('print_revision', 1), ('confirmed_revision', 0)]:
             if name not in order_columns:
                 conn.execute(text(f'ALTER TABLE orders ADD COLUMN {name} INTEGER NOT NULL DEFAULT {initial}'))
-    if 'clients' in inspector.get_table_names():
-        columns = {c['name'] for c in inspector.get_columns('clients')}
-        if 'reminder_enabled' not in columns:
-            with engine.begin() as conn:
+    tables = set(inspector.get_table_names())
+    with engine.begin() as conn:
+        if 'clients' in tables:
+            columns = {c['name'] for c in inspector.get_columns('clients')}
+            if 'reminder_enabled' not in columns:
                 conn.execute(text("ALTER TABLE clients ADD COLUMN reminder_enabled BOOLEAN NOT NULL DEFAULT TRUE"))
+        if 'companies' in tables:
+            columns = {c['name'] for c in inspector.get_columns('companies')}
+            additions = {
+                'self_registration_enabled': "ALTER TABLE companies ADD COLUMN self_registration_enabled BOOLEAN NOT NULL DEFAULT FALSE",
+                'self_registration_code_hash': "ALTER TABLE companies ADD COLUMN self_registration_code_hash VARCHAR(255)",
+                'self_registration_requires_approval': "ALTER TABLE companies ADD COLUMN self_registration_requires_approval BOOLEAN NOT NULL DEFAULT FALSE",
+                'self_registration_payment_terms_days': "ALTER TABLE companies ADD COLUMN self_registration_payment_terms_days INTEGER NOT NULL DEFAULT 7",
+            }
+            for name, ddl in additions.items():
+                if name not in columns:
+                    conn.execute(text(ddl))
 
 
 def get_reminder_settings(db: Session, company_id: int = 1):
@@ -475,8 +516,11 @@ def client_login_get(request: Request, db: Session = Depends(get_db)):
 @app.post('/cliente/login')
 def client_login_post(request: Request, email: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
     client = db.scalar(select(Client).where(func.lower(Client.email) == email.strip().lower()))
-    if not client or not client.is_active or not verify_password(password, client.password_hash):
+    if not client or not verify_password(password, client.password_hash):
         flash(request, 'E-mail ou senha inválidos.', 'error')
+        return RedirectResponse('/cliente/login', 303)
+    if not client.is_active:
+        flash(request, 'Seu cadastro ainda não está liberado para pedidos. Entre em contato com a horta.', 'error')
         return RedirectResponse('/cliente/login', 303)
     request.session.clear()
     request.session['client_id'] = client.id
@@ -487,6 +531,74 @@ def client_login_post(request: Request, email: str = Form(...), password: str = 
 def client_logout(request: Request):
     request.session.clear()
     return RedirectResponse('/cliente/login', 303)
+
+
+@app.get('/cliente/cadastro')
+def client_signup_get(request: Request, db: Session = Depends(get_db)):
+    company = db.get(Company, 1)
+    if not company or not company.self_registration_enabled:
+        flash(request, 'O autocadastro de clientes não está disponível no momento.', 'error')
+        return RedirectResponse('/cliente/login', 303)
+    return templates.TemplateResponse('client_signup.html', base_context(request, company=company))
+
+
+@app.post('/cliente/cadastro')
+async def client_signup_post(request: Request, db: Session = Depends(get_db)):
+    company = db.get(Company, 1)
+    if not company or not company.self_registration_enabled or not company.self_registration_code_hash:
+        flash(request, 'O autocadastro de clientes não está disponível no momento.', 'error')
+        return RedirectResponse('/cliente/login', 303)
+    form = await request.form()
+    provisional_code = (form.get('provisional_code') or '').strip()
+    if not verify_password(provisional_code, company.self_registration_code_hash):
+        flash(request, 'Senha/código provisório inválido.', 'error')
+        return RedirectResponse('/cliente/cadastro', 303)
+    password = form.get('password') or ''
+    password2 = form.get('password2') or ''
+    if len(password) < 8 or password != password2:
+        flash(request, 'Sua nova senha deve ter no mínimo 8 caracteres e as duas senhas precisam ser iguais.', 'error')
+        return RedirectResponse('/cliente/cadastro', 303)
+    company_name = (form.get('company_name') or '').strip()
+    email = (form.get('email') or '').strip().lower()
+    if not company_name or not email:
+        flash(request, 'Informe seu nome/razão social e e-mail.', 'error')
+        return RedirectResponse('/cliente/cadastro', 303)
+    client = Client(
+        company_id=company.id,
+        company_name=company_name,
+        trade_name=(form.get('trade_name') or '').strip() or None,
+        document=(form.get('document') or '').strip() or None,
+        contact_name=(form.get('contact_name') or '').strip() or None,
+        email=email,
+        password_hash=hash_password(password),
+        phone=(form.get('phone') or '').strip() or None,
+        whatsapp=(form.get('whatsapp') or '').strip() or None,
+        address=(form.get('address') or '').strip() or None,
+        city=(form.get('city') or '').strip() or None,
+        state=(form.get('state') or '').strip().upper() or None,
+        zip_code=(form.get('zip_code') or '').strip() or None,
+        payment_terms_days=company.self_registration_payment_terms_days or 0,
+        credit_limit=None,
+        manual_blocked=False,
+        blocked_reason=None,
+        is_active=not company.self_registration_requires_approval,
+        reminder_enabled=form.get('reminder_enabled') == 'on',
+    )
+    db.add(client)
+    try:
+        db.commit()
+        db.refresh(client)
+    except IntegrityError:
+        db.rollback()
+        flash(request, 'Este e-mail já está cadastrado. Use Entrar ou Esqueci minha senha.', 'error')
+        return RedirectResponse('/cliente/cadastro', 303)
+    if company.self_registration_requires_approval:
+        flash(request, 'Cadastro enviado com sucesso. Aguarde a liberação da horta para fazer seu primeiro pedido.', 'success')
+        return RedirectResponse('/cliente/login', 303)
+    request.session.clear()
+    request.session['client_id'] = client.id
+    flash(request, 'Cadastro concluído! Você já pode montar seu primeiro pedido.', 'success')
+    return RedirectResponse('/cliente/pedido', 303)
 
 
 @app.get('/cliente/esqueci-senha')
@@ -589,6 +701,21 @@ async def company_post(request: Request, logo: UploadFile | None = File(None), d
     company.city = (form.get('city') or '').strip() or None
     company.state = (form.get('state') or '').strip().upper() or None
     company.zip_code = (form.get('zip_code') or '').strip() or None
+    company.self_registration_enabled = form.get('self_registration_enabled') == 'on'
+    company.self_registration_requires_approval = form.get('self_registration_requires_approval') == 'on'
+    try:
+        company.self_registration_payment_terms_days = max(0, min(365, int(form.get('self_registration_payment_terms_days') or 7)))
+    except ValueError:
+        company.self_registration_payment_terms_days = 7
+    registration_code = (form.get('self_registration_code') or '').strip()
+    if registration_code:
+        if len(registration_code) < 6:
+            flash(request, 'A senha/código provisório de autocadastro deve ter no mínimo 6 caracteres.', 'error')
+            return RedirectResponse('/admin/empresa', 303)
+        company.self_registration_code_hash = hash_password(registration_code)
+    if company.self_registration_enabled and not company.self_registration_code_hash:
+        flash(request, 'Defina uma senha/código provisório antes de ativar o autocadastro de clientes.', 'error')
+        return RedirectResponse('/admin/empresa', 303)
     if form.get('remove_logo') == 'on':
         company.logo_data = None
         company.logo_content_type = None
@@ -607,6 +734,65 @@ async def company_post(request: Request, logo: UploadFile | None = File(None), d
     db.commit()
     flash(request, 'Dados da empresa atualizados.')
     return RedirectResponse('/admin/empresa', 303)
+
+
+# ------------------------ MANUTENCAO / LIMPEZA DE TESTES ------------------------
+def movement_counts(db: Session, company_id: int):
+    return {
+        'clients': db.scalar(select(func.count(Client.id)).where(Client.company_id == company_id)) or 0,
+        'availability': db.scalar(select(func.count(Availability.id)).where(Availability.company_id == company_id)) or 0,
+        'orders': db.scalar(select(func.count(Order.id)).where(Order.company_id == company_id)) or 0,
+        'receivables': db.scalar(select(func.count(Receivable.id)).where(Receivable.company_id == company_id)) or 0,
+        'receipts': db.scalar(select(func.count(Receipt.id)).where(Receipt.company_id == company_id)) or 0,
+        'reminders': db.scalar(select(func.count(ReminderLog.id)).where(ReminderLog.company_id == company_id)) or 0,
+    }
+
+
+@app.get('/admin/manutencao')
+def maintenance_get(request: Request, db: Session = Depends(get_db)):
+    operator = require_operator(request, db)
+    if not operator:
+        return RedirectResponse('/login', 303)
+    if operator.role != 'ADMIN':
+        raise HTTPException(403, 'Somente um administrador pode limpar a base de testes.')
+    return templates.TemplateResponse('maintenance.html', base_context(
+        request, operator=operator, counts=movement_counts(db, operator.company_id)
+    ))
+
+
+@app.post('/admin/manutencao/zerar')
+async def maintenance_reset(request: Request, db: Session = Depends(get_db)):
+    operator = require_operator(request, db)
+    if not operator:
+        return RedirectResponse('/login', 303)
+    if operator.role != 'ADMIN':
+        raise HTTPException(403, 'Somente um administrador pode limpar a base de testes.')
+    form = await request.form()
+    confirmation = (form.get('confirmation') or '').strip().upper()
+    password = form.get('password') or ''
+    if confirmation != 'ZERAR BANCO':
+        flash(request, 'Digite exatamente ZERAR BANCO para confirmar.', 'error')
+        return RedirectResponse('/admin/manutencao', 303)
+    if not verify_password(password, operator.password_hash):
+        flash(request, 'Senha do administrador inválida. Nenhum dado foi apagado.', 'error')
+        return RedirectResponse('/admin/manutencao', 303)
+
+    company_id = operator.company_id
+    receipt_ids = select(Receipt.id).where(Receipt.company_id == company_id)
+    order_ids = select(Order.id).where(Order.company_id == company_id)
+
+    db.query(ReceiptItem).filter(ReceiptItem.receipt_id.in_(receipt_ids)).delete(synchronize_session=False)
+    db.query(Receipt).filter(Receipt.company_id == company_id).delete(synchronize_session=False)
+    db.query(PasswordResetToken).filter(PasswordResetToken.company_id == company_id).delete(synchronize_session=False)
+    db.query(ReminderLog).filter(ReminderLog.company_id == company_id).delete(synchronize_session=False)
+    db.query(Receivable).filter(Receivable.company_id == company_id).delete(synchronize_session=False)
+    db.query(OrderItem).filter(OrderItem.order_id.in_(order_ids)).delete(synchronize_session=False)
+    db.query(Order).filter(Order.company_id == company_id).delete(synchronize_session=False)
+    db.query(Availability).filter(Availability.company_id == company_id).delete(synchronize_session=False)
+    db.query(Client).filter(Client.company_id == company_id).delete(synchronize_session=False)
+    db.commit()
+    flash(request, 'Base de testes limpa com sucesso. Produtos, empresa, operadores e configurações foram preservados.', 'success')
+    return RedirectResponse('/admin/manutencao', 303)
 
 
 # ------------------------ LEMBRETES ------------------------
@@ -686,9 +872,58 @@ def admin_dashboard(request: Request, target: str | None = None, db: Session = D
     return templates.TemplateResponse('admin_dashboard.html', base_context(
         request, operator=operator, target_date=target_date, orders=orders, missing=missing,
         summary_rows=summary_rows, total_sales=total_sales, avg_ticket=avg_ticket,
-        overdue_count=overdue_count, print_days=print_days(db,operator.company_id),
+        overdue_count=overdue_count, print_days=print_days(db,operator.company_id), can_print=(target_date == tomorrow_local()),
         chart_labels=[r[0] for r in summary_rows], chart_values=[float(r[2] or 0) for r in summary_rows]
     ))
+
+
+
+@app.get('/admin/relatorios/colheita')
+def harvest_summary_report(request: Request, target: str | None = None, print_mode: int = 0, db: Session = Depends(get_db)):
+    operator = require_operator(request, db)
+    if not operator:
+        return RedirectResponse('/login', 303)
+    target_date = parse_date(target, tomorrow_local())
+    can_print = target_date == tomorrow_local()
+    if print_mode and not can_print:
+        flash(
+            request,
+            f'Impressão bloqueada: o relatório para colheita só pode ser impresso para {tomorrow_local().strftime("%d/%m/%Y")} (dia seguinte).',
+            'warning',
+        )
+        return RedirectResponse(f'/admin?target={target_date.isoformat()}', 303)
+    summary_rows = db.execute(
+        select(Product.name, Product.unit, func.sum(OrderItem.quantity), func.sum(OrderItem.total))
+        .join(OrderItem.product)
+        .join(OrderItem.order)
+        .where(
+            Order.company_id == operator.company_id,
+            Order.delivery_date == target_date,
+            Order.status == 'SUBMITTED',
+        )
+        .group_by(Product.id, Product.name, Product.unit)
+        .order_by(Product.name)
+    ).all()
+    orders_count = db.scalar(
+        select(func.count(Order.id)).where(
+            Order.company_id == operator.company_id,
+            Order.delivery_date == target_date,
+            Order.status == 'SUBMITTED',
+        )
+    ) or 0
+    return templates.TemplateResponse(
+        'harvest_summary.html',
+        base_context(
+            request,
+            operator=operator,
+            target_date=target_date,
+            summary_rows=summary_rows,
+            orders_count=orders_count,
+            can_print=can_print,
+            print_mode=bool(print_mode),
+            print_title=f'Total para colher - {target_date.strftime("%d/%m/%Y")}',
+        ),
+    )
 
 # ------------------------ PRODUTOS CRUD ------------------------
 @app.get('/admin/produtos')
@@ -768,7 +1003,12 @@ def availability_get(request: Request, target: str | None = None, db: Session = 
     products=db.scalars(select(Product).where(Product.company_id==operator.company_id, Product.is_active==True).order_by(Product.category,Product.name)).all()
     rows=db.scalars(select(Availability).where(Availability.company_id==operator.company_id, Availability.sale_date==target_date)).all()
     amap={r.product_id:r for r in rows}
-    return templates.TemplateResponse('availability.html',base_context(request,operator=operator,target_date=target_date,products=products,amap=amap))
+    reserved_map=reserved_by_product(db, operator.company_id, target_date)
+    remaining_map={}
+    for r in rows:
+        if r.stock_limit is not None:
+            remaining_map[r.product_id]=max(Decimal(r.stock_limit)-reserved_map.get(r.product_id,Decimal('0')),Decimal('0'))
+    return templates.TemplateResponse('availability.html',base_context(request,operator=operator,target_date=target_date,products=products,amap=amap,reserved_map=reserved_map,remaining_map=remaining_map))
 
 
 @app.post('/admin/disponibilidade')
@@ -777,13 +1017,121 @@ async def availability_post(request: Request, db: Session = Depends(get_db)):
     if not operator: return RedirectResponse('/login',303)
     form=await request.form(); target_date=parse_date(form.get('target_date'),tomorrow_local())
     products=db.scalars(select(Product).where(Product.company_id==operator.company_id, Product.is_active==True)).all()
-    db.query(Availability).filter(Availability.company_id==operator.company_id, Availability.sale_date==target_date).delete(synchronize_session=False)
+    reserved_map=reserved_by_product(db, operator.company_id, target_date)
+    configs=[]
     for p in products:
         if form.get(f'available_{p.id}') == 'on':
-            price_raw=form.get(f'price_{p.id}','').strip(); stock_raw=form.get(f'stock_{p.id}','').strip()
-            db.add(Availability(company_id=operator.company_id, sale_date=target_date,product_id=p.id,price_override=parse_decimal(price_raw) if price_raw else None,stock_limit=parse_decimal(stock_raw) if stock_raw else None))
+            price_raw=(form.get(f'price_{p.id}','') or '').strip(); stock_raw=(form.get(f'stock_{p.id}','') or '').strip()
+            try:
+                stock=parse_optional_integer(stock_raw)
+            except ValueError as exc:
+                flash(request,f'{p.name}: {exc}','error')
+                return RedirectResponse(f'/admin/disponibilidade?target={target_date.isoformat()}',303)
+            reserved=reserved_map.get(p.id,Decimal('0'))
+            if stock is not None and stock < reserved:
+                flash(request,f'{p.name}: já existem {qty(reserved)} {p.unit} em pedidos; o estoque do dia não pode ser menor que isso.','error')
+                return RedirectResponse(f'/admin/disponibilidade?target={target_date.isoformat()}',303)
+            configs.append((p, parse_decimal(price_raw) if price_raw else None, stock))
+    db.query(Availability).filter(Availability.company_id==operator.company_id, Availability.sale_date==target_date).delete(synchronize_session=False)
+    for p, price, stock in configs:
+        db.add(Availability(company_id=operator.company_id, sale_date=target_date,product_id=p.id,price_override=price,stock_limit=stock))
     db.commit(); flash(request,f'Disponibilidade de {target_date.strftime("%d/%m/%Y")} salva.')
     return RedirectResponse(f'/admin/disponibilidade?target={target_date.isoformat()}',303)
+
+
+@app.post('/admin/disponibilidade/periodo')
+async def availability_period_post(request: Request, db: Session = Depends(get_db)):
+    """Aplica ou remove produtos selecionados em todas as datas de um intervalo, sem apagar os demais produtos já configurados."""
+    operator = require_operator(request, db)
+    if not operator:
+        return RedirectResponse('/login', 303)
+    form = await request.form()
+    start_date = parse_date(form.get('period_start'))
+    end_date = parse_date(form.get('period_end'))
+    if not start_date or not end_date:
+        flash(request, 'Informe a data inicial e final do período.', 'error')
+        return RedirectResponse('/admin/disponibilidade', 303)
+    if end_date < start_date:
+        flash(request, 'A data final não pode ser anterior à data inicial.', 'error')
+        return RedirectResponse(f'/admin/disponibilidade?target={start_date.isoformat()}', 303)
+    days = (end_date - start_date).days + 1
+    if days > 366:
+        flash(request, 'O período máximo permitido é de 366 dias.', 'error')
+        return RedirectResponse(f'/admin/disponibilidade?target={start_date.isoformat()}', 303)
+
+    products = db.scalars(select(Product).where(Product.company_id == operator.company_id, Product.is_active == True).order_by(Product.name)).all()
+    selected = [p for p in products if form.get(f'period_product_{p.id}') == 'on']
+    if not selected:
+        flash(request, 'Selecione pelo menos um produto para aplicar ao período.', 'warning')
+        return RedirectResponse(f'/admin/disponibilidade?target={start_date.isoformat()}', 303)
+
+    action = (form.get('period_action') or 'add').strip().lower()
+    if action == 'remove':
+        ids = [p.id for p in selected]
+        removed = db.query(Availability).filter(
+            Availability.company_id == operator.company_id,
+            Availability.product_id.in_(ids),
+            Availability.sale_date >= start_date,
+            Availability.sale_date <= end_date,
+        ).delete(synchronize_session=False)
+        db.commit()
+        flash(request, f'{removed} disponibilidade(s) removida(s) entre {start_date.strftime("%d/%m/%Y")} e {end_date.strftime("%d/%m/%Y")}.')
+        return RedirectResponse(f'/admin/disponibilidade?target={start_date.isoformat()}', 303)
+
+    configs = {}
+    for p in selected:
+        price_raw = (form.get(f'period_price_{p.id}') or '').strip()
+        stock_raw = (form.get(f'period_stock_{p.id}') or '').strip()
+        try:
+            stock = parse_optional_integer(stock_raw)
+        except ValueError as exc:
+            flash(request, f'{p.name}: {exc}', 'error')
+            return RedirectResponse(f'/admin/disponibilidade?target={start_date.isoformat()}', 303)
+        configs[p.id] = (parse_decimal(price_raw) if price_raw else None, stock, p)
+
+    controlled_ids = [pid for pid, (_, stock, _) in configs.items() if stock is not None]
+    if controlled_ids:
+        reserved_rows = db.execute(
+            select(Order.delivery_date, OrderItem.product_id, func.coalesce(func.sum(OrderItem.quantity), 0))
+            .join(OrderItem, OrderItem.order_id == Order.id)
+            .where(
+                Order.company_id == operator.company_id,
+                Order.status == 'SUBMITTED',
+                Order.delivery_date >= start_date,
+                Order.delivery_date <= end_date,
+                OrderItem.product_id.in_(controlled_ids),
+            )
+            .group_by(Order.delivery_date, OrderItem.product_id)
+        ).all()
+        for delivery_date, product_id, reserved in reserved_rows:
+            _, stock, product = configs[product_id]
+            if stock is not None and stock < Decimal(reserved or 0):
+                flash(request, f'{product.name} em {delivery_date.strftime("%d/%m/%Y")}: já existem {qty(reserved)} {product.unit} em pedidos; informe estoque igual ou maior.', 'error')
+                return RedirectResponse(f'/admin/disponibilidade?target={start_date.isoformat()}', 303)
+
+    changed = 0
+    current = start_date
+    while current <= end_date:
+        for p in selected:
+            row = db.scalar(select(Availability).where(
+                Availability.company_id == operator.company_id,
+                Availability.sale_date == current,
+                Availability.product_id == p.id,
+            ))
+            price, stock, _ = configs[p.id]
+            if row:
+                row.price_override = price
+                row.stock_limit = stock
+            else:
+                db.add(Availability(
+                    company_id=operator.company_id, sale_date=current, product_id=p.id,
+                    price_override=price, stock_limit=stock
+                ))
+            changed += 1
+        current += timedelta(days=1)
+    db.commit()
+    flash(request, f'{len(selected)} produto(s) disponibilizado(s) por {days} dia(s), de {start_date.strftime("%d/%m/%Y")} até {end_date.strftime("%d/%m/%Y")}.')
+    return RedirectResponse(f'/admin/disponibilidade?target={start_date.isoformat()}', 303)
 
 # ------------------------ CLIENTES CRUD ------------------------
 @app.get('/admin/clientes')
@@ -836,13 +1184,38 @@ async def client_edit_post(client_id:int,request:Request,db:Session=Depends(get_
     c=db.get(Client,client_id)
     if not c or c.company_id != operator.company_id:raise HTTPException(404)
     form=await request.form()
-    c.company_name=form.get('company_name','').strip();c.trade_name=form.get('trade_name','').strip() or None;c.document=form.get('document','').strip() or None;c.contact_name=form.get('contact_name','').strip() or None;c.email=form.get('email','').strip().lower();c.phone=form.get('phone','').strip() or None;c.whatsapp=form.get('whatsapp','').strip() or None;c.address=form.get('address','').strip() or None;c.city=form.get('city','').strip() or None;c.state=form.get('state','').strip().upper() or None;c.zip_code=form.get('zip_code','').strip() or None;c.payment_terms_days=int(form.get('payment_terms_days') or 7);c.credit_limit=parse_decimal(form.get('credit_limit')) if form.get('credit_limit','').strip() else None;c.manual_blocked=form.get('manual_blocked')=='on';c.blocked_reason=form.get('blocked_reason','').strip() or None;c.is_active=form.get('is_active')=='on';c.reminder_enabled=form.get('reminder_enabled')=='on'
+    old_terms=int(c.payment_terms_days or 0)
+    try:
+        new_terms=max(0,min(365,int(form.get('payment_terms_days') or 0)))
+    except (TypeError,ValueError):
+        new_terms=old_terms
+    recalc_open=form.get('recalculate_open_due_dates')=='on'
+    c.company_name=form.get('company_name','').strip();c.trade_name=form.get('trade_name','').strip() or None;c.document=form.get('document','').strip() or None;c.contact_name=form.get('contact_name','').strip() or None;c.email=form.get('email','').strip().lower();c.phone=form.get('phone','').strip() or None;c.whatsapp=form.get('whatsapp','').strip() or None;c.address=form.get('address','').strip() or None;c.city=form.get('city','').strip() or None;c.state=form.get('state','').strip().upper() or None;c.zip_code=form.get('zip_code','').strip() or None;c.payment_terms_days=new_terms;c.credit_limit=parse_decimal(form.get('credit_limit')) if form.get('credit_limit','').strip() else None;c.manual_blocked=form.get('manual_blocked')=='on';c.blocked_reason=form.get('blocked_reason','').strip() or None;c.is_active=form.get('is_active')=='on';c.reminder_enabled=form.get('reminder_enabled')=='on'
     if form.get('password','').strip():
         if len(form.get('password'))<8:flash(request,'Nova senha deve ter no mínimo 8 caracteres.','error');return RedirectResponse(f'/admin/clientes/{client_id}/editar',303)
         c.password_hash=hash_password(form.get('password'))
+    recalculated=0
+    if recalc_open and new_terms != old_terms:
+        open_recs=db.scalars(select(Receivable).options(joinedload(Receivable.order)).where(Receivable.client_id==c.id,Receivable.company_id==operator.company_id,Receivable.status!='PAGO')).all()
+        for r in open_recs:
+            if receivable_outstanding(r) <= 0 or not r.order:
+                continue
+            r.due_date=r.order.delivery_date+timedelta(days=new_terms)
+            update_receivable_status(r)
+            recalculated+=1
     try:db.commit()
     except IntegrityError:db.rollback();flash(request,'E-mail já utilizado por outro cliente.','error');return RedirectResponse(f'/admin/clientes/{client_id}/editar',303)
-    flash(request,'Cliente atualizado.')
+    if recalculated:
+        reason=client_block_reason(db,c)
+        db.commit()
+        if reason:
+            flash(request,f'Cliente atualizado. {recalculated} título(s) em aberto tiveram o vencimento recalculado. O cliente ainda está bloqueado: {reason}','warning')
+        else:
+            flash(request,f'Cliente atualizado. {recalculated} título(s) em aberto tiveram o vencimento recalculado e o cliente está liberado para novos pedidos.','success')
+    elif recalc_open and new_terms == old_terms:
+        flash(request,'Cliente atualizado. O prazo não mudou, portanto nenhum vencimento foi recalculado.','warning')
+    else:
+        flash(request,'Cliente atualizado.')
     return RedirectResponse('/admin/clientes',303)
 
 
@@ -939,7 +1312,13 @@ def client_order_get(request:Request,delivery:str|None=None,db:Session=Depends(g
     avail=sorted(avail,key=lambda a:(a.product.category or '',a.product.name))
     order=db.scalar(select(Order).options(joinedload(Order.items)).where(Order.company_id==client.company_id, Order.client_id==client.id,Order.delivery_date==target,Order.status=='SUBMITTED'))
     quantities={i.product_id:i.quantity for i in order.items} if order else {}
-    return templates.TemplateResponse('client_order.html',base_context(request,client_session=client,client=client,target_date=target,avail=avail,quantities=quantities,order=order,block_reason=block_reason,order_open=order_open_for(target,company,selected,now),cutoff_value=cutoff_time(company), selected=selected, company=company))
+    existing_id=order.id if order else None
+    reserved_map=reserved_by_product(db, client.company_id, target, existing_id)
+    remaining_by_product={}
+    for a in avail:
+        if a.stock_limit is not None:
+            remaining_by_product[a.product_id]=max(Decimal(a.stock_limit)-reserved_map.get(a.product_id,Decimal('0')),Decimal('0'))
+    return templates.TemplateResponse('client_order.html',base_context(request,client_session=client,client=client,target_date=target,avail=avail,quantities=quantities,order=order,block_reason=block_reason,order_open=order_open_for(target,company,selected,now),cutoff_value=cutoff_time(company),selected=selected,company=company,remaining_by_product=remaining_by_product,notes_value=order.notes if order and order.notes else ''))
 
 
 @app.post('/cliente/pedido')
@@ -955,34 +1334,64 @@ async def client_order_post(request:Request,db:Session=Depends(get_db)):
     if not order_open_for(target,company,selected,now):
         flash(request,'Data ou horário não permitido. Confira a data de entrega.', 'error')
         return RedirectResponse(dest,303)
-    avail=db.scalars(select(Availability).options(joinedload(Availability.product)).where(Availability.company_id==client.company_id, Availability.sale_date==target).order_by(Availability.id).with_for_update(of=Availability)).all()
-    requested=[]; errors=[]
+    # Bloqueia as linhas de disponibilidade durante a validação para reduzir risco de venda acima do estoque em acessos simultâneos.
+    avail=db.scalars(
+        select(Availability)
+        .where(Availability.company_id==client.company_id, Availability.sale_date==target)
+        .order_by(Availability.id).with_for_update()
+    ).all()
+    avail=sorted(avail,key=lambda a:(a.product.category or '',a.product.name))
+    requested=[]; errors=[]; draft_quantities={}
     existing=db.scalar(select(Order).options(joinedload(Order.items)).where(Order.company_id==client.company_id, Order.client_id==client.id,Order.delivery_date==target,Order.status=='SUBMITTED'))
-    existing_id=existing.id if existing else -1
+    existing_id=existing.id if existing else None
+    reserved_map=reserved_by_product(db, client.company_id, target, existing_id)
+    remaining_by_product={}
+    for a in avail:
+        if a.stock_limit is not None:
+            remaining_by_product[a.product_id]=max(Decimal(a.stock_limit)-reserved_map.get(a.product_id,Decimal('0')),Decimal('0'))
+
     for a in avail:
         q=parse_decimal(form.get(f'qty_{a.product_id}'))
+        if q < 0:
+            errors.append(f'{a.product.name}: a quantidade não pode ser negativa.')
+            draft_quantities[a.product_id]=0
+            continue
+        if q != q.to_integral_value():
+            errors.append(f'{a.product.name}: informe somente unidades inteiras (1, 2, 3...).')
+            draft_quantities[a.product_id]=0
+            continue
+        q = q.to_integral_value()
+        draft_quantities[a.product_id]=q
         if q>0:
             if a.stock_limit is not None:
-                other_qty=db.scalar(select(func.coalesce(func.sum(OrderItem.quantity),0)).join(Order).where(Order.company_id==client.company_id, Order.delivery_date==target,OrderItem.product_id==a.product_id,Order.id!=existing_id,Order.status=='SUBMITTED')) or Decimal('0')
-                if Decimal(other_qty)+q>Decimal(a.stock_limit):
-                    remaining=max(Decimal(a.stock_limit)-Decimal(other_qty),Decimal('0'))
-                    errors.append(f'{a.product.name}: disponível restante {qty(remaining)} {a.product.unit}.')
+                remaining=remaining_by_product.get(a.product_id,Decimal('0'))
+                if q>remaining:
+                    errors.append(f'{a.product.name}: restam somente {qty(remaining)} {a.product.unit}. A quantidade deste produto foi zerada; os demais itens foram mantidos.')
+                    draft_quantities[a.product_id]=0
                     continue
             price=Decimal(a.price_override if a.price_override is not None else a.product.default_price)
             requested.append((a.product_id,q,price,(q*price).quantize(Decimal('0.01'))))
+
+    notes_value=(form.get('notes','') or '').strip()
     if errors:
-        flash(request,' '.join(errors),'error');return RedirectResponse(dest,303)
+        # Não perde o pedido digitado: apenas os produtos com erro voltam para zero.
+        return templates.TemplateResponse('client_order.html',base_context(
+            request, client_session=client, client=client, target_date=target, avail=avail,
+            quantities=draft_quantities, order=existing, block_reason=None, order_open=True,
+            cutoff_value=cutoff_time(company),selected=selected,company=company, remaining_by_product=remaining_by_product,
+            notes_value=notes_value, flash={'message':' '.join(errors),'kind':'error'}
+        ), status_code=400)
     if not requested:
         flash(request,'Informe a quantidade de pelo menos um produto.','error');return RedirectResponse(dest,303)
     order=existing
     if not order:
-        order=Order(company_id=client.company_id, number='TEMP',client_id=client.id,delivery_date=target,status='SUBMITTED',notes=form.get('notes','').strip() or None,total=0);db.add(order);db.flush();order.number=f'PED-{target.strftime("%Y%m%d")}-{order.id:05d}'
+        order=Order(company_id=client.company_id, number='TEMP',client_id=client.id,delivery_date=target,status='SUBMITTED',notes=notes_value or None,total=0);db.add(order);db.flush();order.number=f'PED-{target.strftime("%Y%m%d")}-{order.id:05d}'
     else:
-        notes=form.get('notes','').strip() or None
+        notes=notes_value or None
         old_lines=sorted((i.product_id,i.quantity,i.unit_price,i.total) for i in order.items)
         if old_lines != sorted(requested) or order.notes != notes:
             order.print_revision += 1
-        order.notes=notes;order.items.clear();db.flush()
+        order.notes=notes_value or None;order.items.clear();db.flush()
     total=Decimal('0')
     for product_id,q,price,line_total in requested:
         order.items.append(OrderItem(product_id=product_id,quantity=q,unit_price=price,total=line_total));total+=line_total
@@ -993,16 +1402,56 @@ async def client_order_post(request:Request,db:Session=Depends(get_db)):
         rec=Receivable(company_id=client.company_id, order_id=order.id,client_id=client.id,due_date=due_date,amount=total,amount_paid=0,status='PENDENTE');db.add(rec)
     else:
         rec.amount=total;rec.due_date=due_date;update_receivable_status(rec)
-    db.commit();flash(request,f'Pedido {order.number} salvo com sucesso para {target.strftime("%d/%m/%Y")}!')
-    return RedirectResponse(dest,303)
+    db.commit()
+    return RedirectResponse(f'/cliente/pedidos/{order.id}?salvo=1',303)
+
+
+def client_order_can_change(order: Order):
+    return order.status == 'SUBMITTED' and order_open_for(order.delivery_date,order.company,order.company.delivery_select,now_local())
 
 
 @app.get('/cliente/historico')
 def client_history(request:Request,db:Session=Depends(get_db)):
     client=require_client(request,db)
     if not client:return RedirectResponse('/cliente/login',303)
-    orders=db.scalars(select(Order).options(joinedload(Order.items).joinedload(OrderItem.product)).where(Order.company_id==client.company_id, Order.client_id==client.id).order_by(Order.delivery_date.desc()).limit(50)).unique().all()
-    return templates.TemplateResponse('client_history.html',base_context(request,client_session=client,client=client,orders=orders))
+    orders=db.scalars(select(Order).options(joinedload(Order.items).joinedload(OrderItem.product), joinedload(Order.receivable)).where(Order.company_id==client.company_id, Order.client_id==client.id).order_by(Order.delivery_date.desc()).limit(50)).unique().all()
+    return templates.TemplateResponse('client_history.html',base_context(request,client_session=client,client=client,orders=orders,client_order_can_change=client_order_can_change))
+
+
+@app.get('/cliente/pedidos/{order_id}')
+def client_order_detail(order_id:int,request:Request,db:Session=Depends(get_db)):
+    client=require_client(request,db)
+    if not client:return RedirectResponse('/cliente/login',303)
+    order=db.scalar(select(Order).options(joinedload(Order.items).joinedload(OrderItem.product), joinedload(Order.receivable)).where(
+        Order.id==order_id, Order.company_id==client.company_id, Order.client_id==client.id
+    ))
+    if not order:raise HTTPException(404)
+    can_change=client_order_can_change(order)
+    has_payment=bool(order.receivable and Decimal(order.receivable.amount_paid or 0)>0)
+    saved=request.query_params.get('salvo')=='1'
+    return templates.TemplateResponse('client_order_detail.html',base_context(
+        request,client_session=client,client=client,order=order,can_change=can_change,has_payment=has_payment,saved=saved
+    ))
+
+
+@app.post('/cliente/pedidos/{order_id}/excluir')
+def client_order_delete(order_id:int,request:Request,db:Session=Depends(get_db)):
+    client=require_client(request,db)
+    if not client:return RedirectResponse('/cliente/login',303)
+    order=db.scalar(select(Order).options(joinedload(Order.receivable)).where(
+        Order.id==order_id, Order.company_id==client.company_id, Order.client_id==client.id
+    ))
+    if not order:raise HTTPException(404)
+    if not client_order_can_change(order):
+        flash(request,'Este pedido não pode mais ser excluído porque o prazo de alteração encerrou.','error')
+        return RedirectResponse(f'/cliente/pedidos/{order.id}',303)
+    if order.receivable and Decimal(order.receivable.amount_paid or 0)>0:
+        flash(request,'Este pedido já possui pagamento registrado e não pode ser excluído. Entre em contato com a horta.','error')
+        return RedirectResponse(f'/cliente/pedidos/{order.id}',303)
+    number=order.number
+    db.delete(order);db.commit()
+    flash(request,f'Pedido {number} excluído. Se desejar, você pode fazer um novo pedido enquanto o prazo estiver aberto.','success')
+    return RedirectResponse('/cliente/pedido',303)
 
 # ------------------------ PEDIDOS ADMIN / ROMANEIO ------------------------
 @app.get('/admin/pedidos/{order_id}')
@@ -1011,7 +1460,7 @@ def order_detail(order_id:int,request:Request,db:Session=Depends(get_db)):
     if not operator:return RedirectResponse('/login',303)
     order=db.scalar(select(Order).options(joinedload(Order.client),joinedload(Order.items).joinedload(OrderItem.product)).where(Order.id==order_id, Order.company_id==operator.company_id))
     if not order:raise HTTPException(404)
-    return templates.TemplateResponse('order_detail.html',base_context(request,operator=operator,order=order))
+    return templates.TemplateResponse('order_detail.html',base_context(request,operator=operator,order=order,can_print=True))
 
 
 def print_days(db, company_id):
@@ -1042,7 +1491,8 @@ def print_view(request,operator,orders,title,day):
     snapshot=print_signer.dumps([operator.company_id,operator.id,day.isoformat(),
         [[o.id,o.print_revision] for o in orders]]) if orders else None
     return templates.TemplateResponse('romaneio.html',base_context(request,operator=operator,
-        orders=orders,print_title=title,print_snapshot=snapshot),headers={'Cache-Control':'no-store'})
+        orders=orders,print_title=title,print_snapshot=snapshot,
+        pdf_b64=base64.b64encode(generate_romaneios_pdf(orders,operator.company)).decode('ascii') if orders else None),headers={'Cache-Control':'no-store'})
 
 
 @app.post('/admin/romaneios/confirmar')
@@ -1126,6 +1576,34 @@ def receivables_client(client_id:int,request:Request,db:Session=Depends(get_db))
     open_recs=[r for r in recs if receivable_outstanding(r)>0]
     total=sum((receivable_outstanding(r) for r in open_recs),Decimal('0'))
     return templates.TemplateResponse('receivables_client.html',base_context(request,operator=operator,client=client,recs=open_recs,total=total,receivable_outstanding=receivable_outstanding))
+
+
+@app.post('/admin/receber/{receivable_id}/vencimento')
+def receivable_due_date_update(receivable_id:int, request:Request, due_date:str=Form(...), db:Session=Depends(get_db)):
+    operator=require_operator(request,db)
+    if not operator:return RedirectResponse('/login',303)
+    r=db.scalar(select(Receivable).options(joinedload(Receivable.client),joinedload(Receivable.order)).where(Receivable.id==receivable_id,Receivable.company_id==operator.company_id))
+    if not r:raise HTTPException(404)
+    try:
+        new_due=date.fromisoformat(due_date)
+    except (TypeError, ValueError):
+        flash(request,'Informe uma data de vencimento válida.','error')
+        return RedirectResponse(f'/admin/receber/cliente/{r.client_id}',303)
+    if receivable_outstanding(r) <= 0:
+        flash(request,'Este título já está pago e não precisa ter o vencimento alterado.','warning')
+        return RedirectResponse(f'/admin/receber/cliente/{r.client_id}',303)
+    old_due=r.due_date
+    r.due_date=new_due
+    update_receivable_status(r)
+    db.commit()
+    db.refresh(r)
+    reason=client_block_reason(db,r.client)
+    db.commit()
+    if reason:
+        flash(request,f'Vencimento alterado de {old_due.strftime("%d/%m/%Y")} para {new_due.strftime("%d/%m/%Y")}. O cliente ainda está bloqueado: {reason}','warning')
+    else:
+        flash(request,f'Vencimento alterado para {new_due.strftime("%d/%m/%Y")}. Cliente liberado para novos pedidos.','success')
+    return RedirectResponse(f'/admin/receber/cliente/{r.client_id}',303)
 
 
 @app.post('/admin/receber/{receivable_id}/pagamento')

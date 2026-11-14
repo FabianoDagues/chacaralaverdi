@@ -69,6 +69,10 @@ def _draw_copy(c: canvas.Canvas, order, company, *, x: float, y_top: float, widt
     c.setFont('Helvetica', 8.2)
     c.drawRightString(right, top - 6 * mm, f"Entrega: {order.delivery_date.strftime('%d/%m/%Y')}")
 
+    c.setFont('Helvetica', 7)
+    c.drawRightString(right, top - 9 * mm, f"Referência: {order.reference_date:%d/%m/%Y}")
+    if order.print_status=='Alterado':
+        c.drawCentredString(x+width/2,top-9*mm,'ALTERADO - SUBSTITUIR A VIA ANTERIOR')
     rule_y = top - 10 * mm
     c.setLineWidth(0.8)
     c.line(left, rule_y, right, rule_y)

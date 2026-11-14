@@ -21,6 +21,10 @@ class Company(Base):
     city: Mapped[str | None] = mapped_column(String(100), nullable=True)
     state: Mapped[str | None] = mapped_column(String(2), nullable=True)
     zip_code: Mapped[str | None] = mapped_column(String(15), nullable=True)
+    self_registration_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    self_registration_code_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    self_registration_requires_approval: Mapped[bool] = mapped_column(Boolean, default=False)
+    self_registration_payment_terms_days: Mapped[int] = mapped_column(Integer, default=7)
     logo_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     logo_content_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -110,7 +114,6 @@ class Order(Base):
     @property
     def reference_date(self):
         return self.delivery_date - timedelta(days=1)
-
     id: Mapped[int] = mapped_column(primary_key=True)
     company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), default=1)
     number: Mapped[str] = mapped_column(String(40), unique=True, index=True)
