@@ -8,7 +8,7 @@
   <style>
     /* Estilo crítico do relatório operacional: logo pequena e grade com letra grande. */
     @page { size: A4 portrait; margin: 9mm; }
-    .harvest-toolbar{max-width:210mm;margin:1rem auto;display:flex;gap:.5rem}
+    .harvest-toolbar{flex-wrap:wrap;align-items:end;max-width:210mm;margin:1rem auto;display:flex;gap:.5rem}
     .harvest-lock{max-width:210mm;margin:0 auto 1rem}
     .harvest-sheet{max-width:192mm;min-height:270mm;margin:0 auto;background:#fff;border:1px solid #777;padding:7mm 8mm;box-shadow:0 5px 20px rgba(0,0,0,.08)}
     .harvest-header{display:flex;align-items:center;gap:5mm;border-bottom:3px solid #1f2d23;padding-bottom:3mm;margin-bottom:3mm}
@@ -48,16 +48,13 @@
 <body class="print-body harvest-print-body">
   <div class="print-toolbar harvest-toolbar no-print">
     <a class="btn secondary" href="/admin?target={{ target_date.isoformat() }}">Voltar ao dashboard</a>
-    {% if can_print %}<button class="btn primary" onclick="window.print()">🖨 Imprimir total para colher</button>{% else %}<span class="btn primary disabled" aria-disabled="true">🖨 Impressão bloqueada</span>{% endif %}
+    <button class="btn primary" onclick="window.print()">Imprimir relatório exibido</button>
   </div>
-
-  {% if not can_print %}
-  <div class="print-lock harvest-lock no-print">
-    <span>⚠️</span>
-    <div><strong>Consulta sem impressão</strong><span>Para evitar enganos na colheita, a impressão é liberada somente para os pedidos de <b>{{ tomorrow.strftime('%d/%m/%Y') }}</b> (dia seguinte).</span></div>
-  </div>
-  {% endif %}
-
+  <form class="harvest-toolbar no-print" method="get">
+    <label>Data de entrega<input type="date" name="target" value="{{ target_date.isoformat() }}" required></label>
+    <button class="btn secondary">Consultar</button>
+    <button class="btn primary" name="print_mode" value="1">Imprimir por data</button>
+  </form>
   <main class="harvest-sheet">
     <header class="harvest-header">
       {% if company and company.logo_data %}<img class="harvest-logo" src="/empresa/logo" alt="Logo">{% endif %}

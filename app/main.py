@@ -843,7 +843,7 @@ def reminder_run_now(request: Request, db: Session = Depends(get_db)):
 
 # ------------------------ DASHBOARD ------------------------
 @app.get('/admin')
-def admin_dashboard(request: Request, target: str | None = None, db: Session = Depends(get_db)):
+def admin_dashboard(request: Request, target: str | None = None, summary_date: date | None = None, db: Session = Depends(get_db)):
     operator = require_operator(request, db)
     if not operator:
         return RedirectResponse('/login', 303)
@@ -857,11 +857,12 @@ def admin_dashboard(request: Request, target: str | None = None, db: Session = D
             reason = client_block_reason(db, c)
             message = f'Olá, {c.trade_name or c.company_name}! Ainda não recebemos seu pedido para {target_date.strftime("%d/%m/%Y")}. Você pode fazer o pedido aqui: {PUBLIC_BASE_URL}/cliente/login'
             missing.append({'client': c, 'blocked_reason': reason, 'whatsapp_url': whatsapp_link(c.whatsapp or c.phone, message)})
+    selected_summary_date = summary_date or target_date
     summary_rows = db.execute(
         select(Product.name, Product.unit, func.sum(OrderItem.quantity), func.sum(OrderItem.total))
         .join(OrderItem.product)
         .join(OrderItem.order)
-        .where(Order.company_id == operator.company_id, Order.delivery_date == target_date, Order.status == 'SUBMITTED')
+        .where(Order.company_id == operator.company_id, Order.delivery_date == selected_summary_date, Order.status == 'SUBMITTED')
         .group_by(Product.id, Product.name, Product.unit)
         .order_by(func.sum(OrderItem.quantity).desc())
     ).all()
@@ -871,7 +872,7 @@ def admin_dashboard(request: Request, target: str | None = None, db: Session = D
     db.commit()
     return templates.TemplateResponse('admin_dashboard.html', base_context(
         request, operator=operator, target_date=target_date, orders=orders, missing=missing,
-        summary_rows=summary_rows, total_sales=total_sales, avg_ticket=avg_ticket,
+        summary_date=selected_summary_date, summary_rows=summary_rows, total_sales=total_sales, avg_ticket=avg_ticket,
         overdue_count=overdue_count, print_days=print_days(db,operator.company_id), can_print=(target_date == tomorrow_local()),
         chart_labels=[r[0] for r in summary_rows], chart_values=[float(r[2] or 0) for r in summary_rows]
     ))
@@ -879,19 +880,12 @@ def admin_dashboard(request: Request, target: str | None = None, db: Session = D
 
 
 @app.get('/admin/relatorios/colheita')
-def harvest_summary_report(request: Request, target: str | None = None, print_mode: int = 0, db: Session = Depends(get_db)):
+def harvest_summary_report(request: Request, target: str | None = None, print_mode: int = 0, summary_date: date | None = None, db: Session = Depends(get_db)):
     operator = require_operator(request, db)
     if not operator:
         return RedirectResponse('/login', 303)
-    target_date = parse_date(target, tomorrow_local())
-    can_print = target_date == tomorrow_local()
-    if print_mode and not can_print:
-        flash(
-            request,
-            f'Impressão bloqueada: o relatório para colheita só pode ser impresso para {tomorrow_local().strftime("%d/%m/%Y")} (dia seguinte).',
-            'warning',
-        )
-        return RedirectResponse(f'/admin?target={target_date.isoformat()}', 303)
+    target_date = summary_date or parse_date(target, tomorrow_local())
+    can_print = True
     summary_rows = db.execute(
         select(Product.name, Product.unit, func.sum(OrderItem.quantity), func.sum(OrderItem.total))
         .join(OrderItem.product)

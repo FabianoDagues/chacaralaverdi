@@ -1,3 +1,12 @@
+# Atualização v4.10 — impressão de totais por data
+Inclui a v4.9 consolidada e mantém os botões +/−.
+No dashboard, Totais por produto tem filtro próprio por data de entrega. O botão Imprimir por data usa a data preenchida mesmo sem clicar antes em Consultar.
+O restante do dashboard permanece nas entregas de amanhã.
+Relatórios → Total para colher permite consultar e imprimir qualquer data de entrega, inclusive hoje e datas anteriores.
+A data de entrega aparece no cabeçalho da impressão. Sem pedidos, exibe mensagem de relatório vazio.
+Imprimir totais para colheita NÃO confirma os romaneios individuais nem elimina pendências de impressão.
+Atualize os arquivos no mesmo diretório do Dockerfile, preservando o banco e as variáveis.
+
 # Horta Pedidos — v4.9 consolidada
 Base: backup horta_pedidos_v4_8.zip. Inclui escolha de entrega, corte opcional por empresa, relatório por entrega/cliente e controle das versões impressas. A tela de pedido mantém +/− e estoque por produto. Para habilitar: Empresa → Permitir que o cliente escolha a data de entrega. Para atender sem corte, desmarque Limitar horário. Com escolha manual habilitada, hoje e datas futuras são permitidas mesmo após o corte. Libere os produtos para a data escolhida.
 No painel, confirme a impressão após imprimir o PDF. O alerta cobre hoje e amanhã e atualiza a cada minuto com o painel aberto. Pedidos ainda sem confirmação aparecem como novos. Em Relatórios → Pedidos por data e cliente é possível consultar outras datas.
