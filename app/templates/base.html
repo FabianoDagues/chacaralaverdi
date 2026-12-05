@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#2f6f3e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/static/icons/icon-192.png">
-  <link rel="stylesheet" href="/static/style.css?v=4.16">
+  <link rel="stylesheet" href="/static/style.css?v=4.19">
   <title>{% block title %}{{ app_name }}{% endblock %}</title>
   {% block head %}{% endblock %}
 </head>
@@ -47,6 +47,7 @@
 <div class="sidebar-section-title">Administração</div>
 <a href="/admin/empresa" class="{% if request.url.path == '/admin/empresa' or request.url.path.startswith('/admin/empresa/') %}active{% endif %}" {% if request.url.path == '/admin/empresa' or request.url.path.startswith('/admin/empresa/') %}aria-current="page"{% endif %}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 22V3h16v19 M8 7h2 M14 7h2 M8 11h2 M14 11h2 M10 22v-6h4v6"/></svg><span class="menu-label">Empresa</span></a>
 <a href="/admin/usuarios" class="{% if request.url.path == '/admin/usuarios' or request.url.path.startswith('/admin/usuarios/') %}active{% endif %}" {% if request.url.path == '/admin/usuarios' or request.url.path.startswith('/admin/usuarios/') %}aria-current="page"{% endif %}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6 M3 21v-3a6 6 0 0 1 12 0v3 M16 5a3 3 0 0 1 0 6 M18 15a4 4 0 0 1 3 4v2"/></svg><span class="menu-label">Operadores</span></a>
+{% if backup_owner %}<a href="/admin/backups" class="{% if request.url.path.startswith('/admin/backups') %}active{% endif %}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5 M4 12c0 4 16 4 16 0"/></svg><span class="menu-label">Backup do banco</span></a>{% endif %}
 {% if operator.role == 'ADMIN' %}
 <a href="/admin/manutencao" class="{% if request.url.path == '/admin/manutencao' or request.url.path.startswith('/admin/manutencao/') %}active{% endif %}" {% if request.url.path == '/admin/manutencao' or request.url.path.startswith('/admin/manutencao/') %}aria-current="page"{% endif %}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3 M12 18v3 M3 12h3 M18 12h3 M5.6 5.6l2.1 2.1 M16.3 16.3l2.1 2.1 M5.6 18.4l2.1-2.1 M16.3 7.7l2.1-2.1 M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0"/></svg><span class="menu-label">Manutenção</span></a>
 {% endif %}
@@ -99,7 +100,7 @@
     <span>Fone: 44 99875-7636</span>
   </footer>
 </div>
-<script src="/static/app.js?v=4.6"></script>
+<script src="/static/app.js?v=4.19"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

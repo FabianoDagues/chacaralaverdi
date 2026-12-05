@@ -140,7 +140,7 @@ class Tests(unittest.TestCase):
         with SessionLocal() as db:
             db.add(BackupRun(completed_at=datetime.utcnow(),object_key='test',sha256='a'*64,size_bytes=100));db.commit()
         page=self.web.get('/admin').text
-        self.assertIn('v4.16',page);self.assertIn('(Brasília)',page)
+        self.assertIn('v4.18',page);self.assertIn('(Brasília)',page)
         with patch('app.main.startup_reminder_worker'):
             startup();startup()
         self.assertEqual(self.legacy(),self.original)
@@ -227,5 +227,32 @@ class Tests(unittest.TestCase):
         report=self.web.get(f'/admin/relatorios/redes?network_id={self.nid}&start={day}&end={day}')
         self.assertEqual(report.status_code,200)
         for idx in [0,1]:self.assertIn('Total geral da filial — Loja '+str(idx),report.text)
+
+    def test_09_cleanup_and_history(self):
+        day=today_local()+timedelta(days=5)
+        with SessionLocal() as db:
+            s=db.scalar(select(ConsignmentSettlement).where(ConsignmentSettlement.status=='PREVIA').order_by(ConsignmentSettlement.id.desc())); sid=s.id
+        url=f'/admin/consignacao/fechamentos/{sid}'
+        page=self.web.get(url); result=self.web.post(url+'/confirmar',data={'token':self.token(page)})
+        self.assertEqual(result.status_code,200)
+        history=self.web.get(f'/admin/consignacao/apuracao?network_id={self.nid}&cutoff={day}')
+        self.assertIn('Consultar vendidos / perdas',history.text)
+        with SessionLocal() as db:
+            s=db.get(ConsignmentSettlement,sid); report=json.loads(s.snapshot)
+            ids=[b['receivable_id'] for b in report['branches'] if b.get('receivable_id')]
+            self.assertTrue(ids)
+            r=db.get(Receivable,ids[0]);r.amount_paid=1;db.commit()
+        self.assertEqual(self.web.get(url+'/limpar-teste').status_code,409)
+        with SessionLocal() as db:
+            db.get(Receivable,ids[0]).amount_paid=0;db.commit()
+        page=self.web.get(url+'/limpar-teste'); t=self.token(page)
+        self.assertEqual(self.web.post(url+'/limpar-teste',data={'token':t,'confirmation':'wrong','backup':'yes'}).status_code,400)
+        self.assertEqual(self.web.post(url+'/limpar-teste',data={'token':t,'confirmation':'EXCLUIR TESTE','backup':'yes'}).status_code,200)
+        with SessionLocal() as db:
+            self.assertEqual(db.get(ConsignmentSettlement,sid).status,'CANCELADO_TESTE')
+            for rid in ids:self.assertIsNone(db.get(Receivable,rid))
+            for source in report['source']:self.assertEqual(db.get(Order,source[0]).status,'CONSIGNMENT_DELETED')
+        self.assertEqual(self.legacy(),self.original)
+        self.assertEqual(self.web.post(url+'/limpar-teste',data={'token':t,'confirmation':'EXCLUIR TESTE','backup':'yes'}).status_code,409)
 
 if __name__=='__main__':unittest.main(verbosity=2)

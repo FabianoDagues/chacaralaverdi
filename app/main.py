@@ -32,7 +32,7 @@ from .network_logic import network_choices, client_network_id, validate_network,
 from .version import APP_VERSION
 from .db import Base, engine, SessionLocal, get_db
 from .models import (Company, User, Product, Client, Availability, Order, OrderItem, Receivable, PasswordResetToken,
-    Receipt, ReceiptItem, ReminderSettings, ReminderLog, BackupRun, ConsignmentDelivery, ConsignmentSettlement)
+    Receipt, ReceiptItem, ReminderSettings, ReminderLog, BackupRun, ConsignmentDelivery, ConsignmentSettlement, ClientNetwork, RetailNetwork)
 from .security import hash_password, verify_password, generate_reset_token, hash_token
 from .utils import now_local, today_local, tomorrow_local, brl, qty, parse_decimal, whatsapp_link
 from .pdf_reports import generate_romaneios_pdf
@@ -107,6 +107,15 @@ def base_context(request: Request, **kwargs):
             if backup:
                 ctx['last_backup'] = backup.completed_at.replace(tzinfo=timezone.utc).astimezone(TZ)
     ctx['backup_stale'] = not ctx['last_backup'] or now_local() - ctx['last_backup'] > timedelta(hours=26)
+    ctx['backup_owner'] = bool(ctx.get('operator') and ctx['operator'].role == 'ADMIN' and ctx['operator'].email.lower() == ADMIN_EMAIL.lower())
+    ctx['backup_failure'] = False
+    if ctx['backup_owner'] and request.url.path == '/admin':
+        from . import backup_manager
+        try:
+            status = backup_manager.read_json(backup_manager.folder() / 'status.json', {})
+            ctx['backup_failure'] = status.get('state') == 'error' or (status.get('automatic_day') and not status.get('automatic_success') and status.get('state') != 'running')
+        except Exception:
+            ctx['backup_failure'] = True
 
     if not ctx.get('company'):
         actor = ctx.get('operator') or ctx.get('client_session') or ctx.get('client')
@@ -888,6 +897,7 @@ def admin_dashboard(request: Request, target: str | None = None, summary_date: d
     db.commit()
     return templates.TemplateResponse('admin_dashboard.html', base_context(
         request, operator=operator, target_date=target_date, orders=orders, missing=missing,
+        matrix_names=dict(db.execute(select(ClientNetwork.client_id, RetailNetwork.name).join(RetailNetwork, RetailNetwork.id==ClientNetwork.network_id).where(ClientNetwork.company_id==operator.company_id, RetailNetwork.company_id==operator.company_id)).all()),
         summary_date=selected_summary_date, summary_rows=summary_rows, total_sales=total_sales, avg_ticket=avg_ticket,
         overdue_count=overdue_count, print_days=print_days(db,operator.company_id), can_print=(target_date == tomorrow_local()),
         chart_labels=[r[0] for r in summary_rows], chart_values=[float(r[2] or 0) for r in summary_rows]
@@ -1603,7 +1613,7 @@ def receivables_client(client_id:int,request:Request,db:Session=Depends(get_db))
 def receivable_due_date_update(receivable_id:int, request:Request, due_date:str=Form(...), db:Session=Depends(get_db)):
     operator=require_operator(request,db)
     if not operator:return RedirectResponse('/login',303)
-    r=db.scalar(select(Receivable).options(joinedload(Receivable.client),joinedload(Receivable.order)).where(Receivable.id==receivable_id,Receivable.company_id==operator.company_id))
+    r=db.scalar(select(Receivable).options(joinedload(Receivable.client),joinedload(Receivable.order)).where(Receivable.id==receivable_id,Receivable.company_id==operator.company_id).with_for_update(of=Receivable))
     if not r:raise HTTPException(404)
     try:
         new_due=date.fromisoformat(due_date)
@@ -1631,7 +1641,7 @@ def receivable_due_date_update(receivable_id:int, request:Request, due_date:str=
 def receivable_payment(receivable_id:int,request:Request,payment_amount:str=Form(...),payment_method:str=Form(''),notes:str=Form(''),db:Session=Depends(get_db)):
     operator=require_operator(request,db)
     if not operator:return RedirectResponse('/login',303)
-    r=db.scalar(select(Receivable).options(joinedload(Receivable.order),joinedload(Receivable.client)).where(Receivable.id==receivable_id,Receivable.company_id==operator.company_id))
+    r=db.scalar(select(Receivable).options(joinedload(Receivable.order),joinedload(Receivable.client)).where(Receivable.id==receivable_id,Receivable.company_id==operator.company_id).with_for_update(of=Receivable))
     if not r:raise HTTPException(404)
     amount=parse_decimal(payment_amount)
     if amount<=0:flash(request,'Informe um valor de pagamento válido.','error');return RedirectResponse('/admin/receber',303)
@@ -1647,7 +1657,7 @@ def receivables_pay_all(client_id:int,request:Request,payment_method:str=Form(''
     if not operator:return RedirectResponse('/login',303)
     client=db.scalar(select(Client).where(Client.id==client_id,Client.company_id==operator.company_id))
     if not client or client.company_id != operator.company_id:raise HTTPException(404)
-    recs=db.scalars(select(Receivable).options(joinedload(Receivable.order)).where(Receivable.client_id==client_id,Receivable.company_id==operator.company_id).order_by(Receivable.due_date.asc())).all()
+    recs=db.scalars(select(Receivable).options(joinedload(Receivable.order)).where(Receivable.client_id==client_id,Receivable.company_id==operator.company_id).order_by(Receivable.due_date.asc(), Receivable.id).with_for_update(of=Receivable)).all()
     allocations=[(r,receivable_outstanding(r)) for r in recs if receivable_outstanding(r)>0]
     receipt=create_receipt(db,client,operator,allocations,payment_method,notes)
     if not receipt:
@@ -1736,3 +1746,17 @@ app.include_router(network_router)
 
 from .consignment_routes import router as consignment_router
 app.include_router(consignment_router)
+
+
+from .backup_routes import router as backup_router, worker as backup_worker
+app.include_router(backup_router)
+
+@app.on_event('startup')
+async def startup_backup_worker():
+    app.state.backup_task = asyncio.create_task(backup_worker())
+
+@app.on_event('shutdown')
+async def shutdown_backup_worker():
+    task = getattr(app.state, 'backup_task', None)
+    if task:
+        task.cancel()

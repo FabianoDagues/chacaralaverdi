@@ -120,7 +120,7 @@ def delivery_screen(request, db, op, nid, branch_id, day, draft=None, error=None
     return render(request, op, 'consignment_delivery.html', networks=network_choices(db, op.company_id), network=n,
                   branches=branches, client=client, day=day, avail=avail, remaining=remaining, draft=draft or {}, error=error, existing=existing, editable=editable,
                   delete_token=token(op, "delete", order=existing.id, revision=existing.print_revision) if editable else None,
-                  deliveries=deliveries, token=token(op, 'delivery', network=nid, branch=branch_id, day=str(day), key=secrets.token_urlsafe(24), order=existing.id if editable else None, revision=existing.print_revision if editable else None))
+                  delivery_settlements={l.order_id:l.settlement_id for l in db.scalars(select(ConsignmentDelivery).where(ConsignmentDelivery.company_id==op.company_id, ConsignmentDelivery.network_id==nid)).all()} if n else {}, deliveries=deliveries, token=token(op, 'delivery', network=nid, branch=branch_id, day=str(day), key=secrets.token_urlsafe(24), order=existing.id if editable else None, revision=existing.print_revision if editable else None))
 
 
 @router.get('/admin/consignacao/entregas')
@@ -258,6 +258,7 @@ def count_get(request: Request, network_id: int = 0, cutoff: date | None = None,
     orders, source, branches = pending(db, op, network_id, cutoff) if n else ([], [], [])
     draft = db.scalar(select(ConsignmentSettlement).where(ConsignmentSettlement.company_id == op.company_id,
         ConsignmentSettlement.network_id == network_id, ConsignmentSettlement.status == 'PREVIA')) if n else None
+    history = [(h, json.loads(h.snapshot)) for h in db.scalars(select(ConsignmentSettlement).where(ConsignmentSettlement.company_id==op.company_id, ConsignmentSettlement.network_id==network_id, ConsignmentSettlement.cutoff<=cutoff).order_by(ConsignmentSettlement.id.desc())).all()] if n else []
     values = {}; recovered = False; recovery_changed = False
     if restore_id:
         previous = settlement_for(db, op, restore_id)
@@ -269,7 +270,7 @@ def count_get(request: Request, network_id: int = 0, cutoff: date | None = None,
         recovery_changed = digest(saved['source']) != digest(source)
     return render(request, op, 'consignment_count.html', networks=network_choices(db, op.company_id), network=n,
                   cutoff=cutoff, branches=branches, pending_count=len(orders), draft=draft,
-                  values=values, recovered=recovered, recovery_changed=recovery_changed,
+                  history=history, values=values, recovered=recovered, recovery_changed=recovery_changed,
                   token=token(op, 'count', network=network_id, cutoff=str(cutoff), fingerprint=digest(source)))
 
 
@@ -461,3 +462,66 @@ def deletion_log(request:Request,db:Session=Depends(get_db)):
     rows=[(r,json.loads(r.snapshot),r.deleted_at.replace(tzinfo=timezone.utc).astimezone(TZ)) for r in db.scalars(
         select(OrderDeletionLog).where(OrderDeletionLog.company_id==op.company_id).order_by(OrderDeletionLog.id.desc())).all()]
     return render(request,op,'consignment_deletions.html',rows=rows)
+
+# Cancelamento administrativo de testes: somente fechamentos inteiros, sem pagamentos.
+def test_cleanup_plan(db, op, sid, lock=False):
+    from .models import ReceiptItem
+    s = settlement_for(db, op, sid)
+    if lock:
+        network_for(db, op, s.network_id, lock=True); db.refresh(s)
+    if s.status != 'FECHADO':
+        raise HTTPException(409, 'Somente fechamento confirmado pode ser cancelado por esta rotina.')
+    report = json.loads(s.snapshot)
+    links = db.scalars(select(ConsignmentDelivery).where(ConsignmentDelivery.settlement_id == sid)).all()
+    ids = {l.order_id for l in links}
+    if not ids or ids != {x[0] for x in report['source']} or any(l.company_id != op.company_id or l.network_id != s.network_id for l in links):
+        raise HTTPException(409, 'Vínculos divergentes; cancelamento bloqueado.')
+    deliveries = [db.get(Order, i) for i in sorted(ids)]
+    if any(not o or o.company_id != op.company_id or o.status != 'CONSIGNMENT_CLOSED' or o.receivable for o in deliveries):
+        raise HTTPException(409, 'Entregas inconsistentes; cancelamento bloqueado.')
+    sales=[]; recs=[]
+    for b in report['branches']:
+        if not b.get('billing_order_id'):
+            if any(p['sold'] for p in b['products']): raise HTTPException(409, 'Documento financeiro ausente.')
+            continue
+        o=db.get(Order,b['billing_order_id'])
+        if not o or o.company_id != op.company_id or o.client_id != b['id'] or o.status != 'CONSIGNMENT_SALE' or o.number != f'FEC-{sid:05d}-{o.client_id:05d}':
+            raise HTTPException(409,'Documento financeiro divergente.')
+        sales.append(o)
+        q=select(Receivable).where(Receivable.order_id==o.id)
+        if lock:q=q.with_for_update()
+        r=db.scalar(q)
+        if r:
+            if r.id != b.get('receivable_id') or r.company_id != op.company_id or r.client_id != o.client_id or r.amount_paid != 0 or r.paid_at or r.status=='PAGO' or db.scalar(select(ReceiptItem.id).where(ReceiptItem.receivable_id==r.id)):
+                raise HTTPException(409,'Existe pagamento, recibo ou divergência. Nenhum dado foi excluído.')
+            recs.append(r)
+        elif b.get('receivable_id'): raise HTTPException(409,'Título financeiro ausente.')
+    state=dict(deliveries=[dict(id=o.id,number=o.number,branch=o.client.trade_name or o.client.company_name,day=str(o.delivery_date),total=str(o.total)) for o in deliveries],sales=[dict(id=o.id,number=o.number,total=str(o.total)) for o in sales],receivables=[dict(id=r.id,order=r.order.number,branch=r.client.trade_name or r.client.company_name,due=str(r.due_date),amount=str(r.amount)) for r in recs])
+    return s,report,deliveries,sales,recs,state
+
+
+@router.get('/admin/consignacao/fechamentos/{sid}/limpar-teste')
+def cleanup_get(sid:int,request:Request,db:Session=Depends(get_db)):
+    op=require_operator(request,db)
+    if not op or op.role!='ADMIN': raise HTTPException(403)
+    s,report,_,_,_,state=test_cleanup_plan(db,op,sid)
+    return render(request,op,'consignment_cleanup.html',closing=s,report=report,state=state,token=token(op,'cleanup',settlement=sid,fingerprint=digest(state)))
+
+
+@router.post('/admin/consignacao/fechamentos/{sid}/limpar-teste')
+async def cleanup_post(sid:int,request:Request,db:Session=Depends(get_db)):
+    op=require_operator(request,db)
+    if not op or op.role!='ADMIN': raise HTTPException(403)
+    form=await request.form(); data=signed(form.get('token',''),op,'cleanup')
+    if data.get('settlement')!=sid or form.get('confirmation')!='EXCLUIR TESTE' or form.get('backup')!='yes': raise HTTPException(400,'Confirme o backup e a exclusão de teste.')
+    s,report,deliveries,sales,recs,state=test_cleanup_plan(db,op,sid,True)
+    if digest(state)!=data['fingerprint']: raise HTTPException(409,'Dados mudaram. Confira novamente.')
+    for o in deliveries+sales:
+        snap=dict(number=o.number,branch=o.client.trade_name or o.client.company_name,day=str(o.delivery_date),total=str(o.total),reason='Cancelamento de teste',settlement=sid,financial=state,items=[dict(name=i.product.name,quantity=str(i.quantity),price=str(i.unit_price),total=str(i.total)) for i in o.items])
+        db.add(OrderDeletionLog(company_id=op.company_id,order_id=o.id,operator_id=op.id,operator_name=op.name,snapshot=packed(snap)))
+        o.status='CONSIGNMENT_DELETED'; o.print_revision+=1
+    for r in recs: db.delete(r)
+    s.status='CANCELADO_TESTE'; report['cleanup']=dict(operator=op.name,at=datetime.utcnow().isoformat(),records=state); s.snapshot=packed(report)
+    db.commit()
+    flash(request,'Teste cancelado: entregas retiradas dos totais e títulos excluídos. Histórico preservado.')
+    return RedirectResponse(f'/admin/consignacao/fechamentos/{sid}',303)
