@@ -1477,7 +1477,7 @@ def order_detail(order_id:int,request:Request,db:Session=Depends(get_db)):
     if not operator:return RedirectResponse('/login',303)
     order=db.scalar(select(Order).options(joinedload(Order.client),joinedload(Order.items).joinedload(OrderItem.product)).where(Order.id==order_id, Order.company_id==operator.company_id))
     if not order:raise HTTPException(404)
-    return templates.TemplateResponse('order_detail.html',base_context(request,operator=operator,order=order,can_print=order.status!='CONSIGNMENT_SALE'))
+    return templates.TemplateResponse('order_detail.html',base_context(request,operator=operator,order=order,can_print=order.status not in ('CONSIGNMENT_SALE','CONSIGNMENT_DELETED')))
 
 
 def print_days(db, company_id):
@@ -1536,6 +1536,8 @@ def order_romaneio(order_id:int,request:Request,db:Session=Depends(get_db)):
     if not operator:return RedirectResponse('/login',303)
     order=db.scalar(select(Order).options(joinedload(Order.client),joinedload(Order.items).joinedload(OrderItem.product)).where(Order.id==order_id, Order.company_id==operator.company_id))
     if not order:raise HTTPException(404)
+    if order.status=='CONSIGNMENT_DELETED':
+        return RedirectResponse('/admin/consignacao/exclusoes',303)
     if order.status=='CONSIGNMENT_SALE':
         return RedirectResponse('/admin/consignacao/fechamentos',303)
     return print_view(request,operator,[order],f'Romaneio {order.number}',order.delivery_date)

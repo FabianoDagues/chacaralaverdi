@@ -308,3 +308,14 @@ class BackupRun(Base):
     object_key: Mapped[str] = mapped_column(Text)
     sha256: Mapped[str] = mapped_column(String(64))
     size_bytes: Mapped[int] = mapped_column(BigInteger)
+
+
+class OrderDeletionLog(Base):
+    __tablename__ = 'order_deletion_logs'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    order_id: Mapped[int] = mapped_column(Integer, index=True)
+    operator_id: Mapped[int] = mapped_column(Integer)
+    operator_name: Mapped[str] = mapped_column(String(120))
+    deleted_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    snapshot: Mapped[str] = mapped_column(Text)

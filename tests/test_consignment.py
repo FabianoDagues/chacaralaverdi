@@ -140,9 +140,65 @@ class Tests(unittest.TestCase):
         with SessionLocal() as db:
             db.add(BackupRun(completed_at=datetime.utcnow(),object_key='test',sha256='a'*64,size_bytes=100));db.commit()
         page=self.web.get('/admin').text
-        self.assertIn('v4.14',page);self.assertIn('(Brasília)',page)
+        self.assertIn('v4.15',page);self.assertIn('(Brasília)',page)
         with patch('app.main.startup_reminder_worker'):
             startup();startup()
         self.assertEqual(self.legacy(),self.original)
+
+    def test_06_edit_delete_audit_and_future(self):
+        day=today_local()+timedelta(days=2)
+        self.assertEqual(self.web.post('/admin/consignacao/entregas',data=self.form(0,2,100)).status_code,200)
+        self.web.post('/admin/consignacao/entregas',data=self.form(1,2,90))
+        url=f'/admin/consignacao/entregas?network_id={self.nid}&branch_id={self.cids[0]}&target={day}'
+        page=self.web.get(url)
+        self.assertIn('Editando CON-',page.text)
+        self.assertIn(f'name="qty_{self.pid}" value="100"',page.text)
+        edit_token=self.token(page)
+        with SessionLocal() as db:
+            order=db.scalar(select(Order).where(Order.client_id==self.cids[0],Order.delivery_date==day));oid=order.id
+            price=order.items[0].unit_price
+            db.scalar(select(Availability).where(Availability.sale_date==day)).price_override=1;db.commit()
+        self.assertEqual(self.web.post('/admin/consignacao/entregas',data={'token':edit_token,f'qty_{self.pid}':'111'}).status_code,400)
+        self.assertEqual(self.web.post('/admin/consignacao/entregas',data={'token':edit_token,f'qty_{self.pid}':'110'}).status_code,200)
+        self.assertEqual(self.web.post('/admin/consignacao/entregas',data={'token':edit_token,f'qty_{self.pid}':'100'}).status_code,409)
+        with SessionLocal() as db:
+            order=db.get(Order,oid);self.assertEqual(order.items[0].quantity,110);self.assertEqual(order.items[0].unit_price,price)
+            self.assertEqual(reserved_by_product(db,1,day)[self.pid],200)
+            self.assertIsNone(order.receivable)
+        # Future dates are valid for both rendering and saving a preview.
+        ap=self.web.get(f'/admin/consignacao/apuracao?network_id={self.nid}&cutoff={day}')
+        self.assertEqual(ap.status_code,200);self.assertIn('Data futura selecionada',ap.text)
+        preview=self.web.post('/admin/consignacao/apuracao',data={'token':self.token(ap),f'sold_{self.cids[0]}_{self.pid}':'60',f'sold_{self.cids[1]}_{self.pid}':'50'})
+        self.assertEqual(preview.status_code,200)
+        page=self.web.get(url)
+        tokens=re.findall(r'name="token" value="([^"]+)"',page.text)
+        delete_token=html.unescape(tokens[-1])
+        endpoint=f'/admin/consignacao/entregas/{oid}/excluir'
+        self.assertIn('Tem certeza que deseja excluir',page.text)
+        self.assertEqual(self.web.post(endpoint,data={'token':delete_token}).status_code,400)
+        for _ in range(2):self.assertEqual(self.web.post(endpoint,data={'token':delete_token,'confirmation':'yes'}).status_code,200)
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Order,oid).status,'CONSIGNMENT_DELETED')
+            logs=db.scalars(select(OrderDeletionLog).where(OrderDeletionLog.order_id==oid)).all();self.assertEqual(len(logs),1)
+            self.assertTrue(logs[0].operator_name);self.assertEqual(json.loads(logs[0].snapshot)['items'][0]['quantity'],'110.000')
+            self.assertEqual(reserved_by_product(db,1,day)[self.pid],90)
+        # Deletion invalidates the saved preview; it cannot bill a removed delivery.
+        self.assertEqual(self.web.post(preview.url.path+'/confirmar',data={'token':self.token(preview)}).status_code,409)
+        self.assertEqual(self.web.get('/admin/consignacao/exclusoes').status_code,200)
+        self.assertEqual(self.legacy(),self.original)
+        self.assertEqual(self.web.post('/admin/consignacao/entregas',data=self.form(0,2,10)).status_code,200)
+        self.web.post(preview.url.path+'/descartar',data={'token':self.token(preview)})
+
+    def test_07_closed_protection_and_removed_availability(self):
+        page=self.web.get(f'/admin/consignacao/entregas?network_id={self.nid}&branch_id={self.cids[0]}&target={today_local()}')
+        self.assertNotIn('Salvar alterações do pedido',page.text)
+        self.assertIn('não pode ser editado',page.text)
+        self.web.post('/admin/consignacao/entregas',data=self.form(0,4,20))
+        day=today_local()+timedelta(days=4)
+        with SessionLocal() as db:
+            a=db.scalar(select(Availability).where(Availability.sale_date==day));db.delete(a);db.commit()
+        edit=self.form(0,4,15)
+        self.assertEqual(self.web.post('/admin/consignacao/entregas',data=edit).status_code,200)
+        self.assertEqual(self.web.post('/admin/consignacao/entregas',data=self.form(0,4,16)).status_code,400)
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -1,3 +1,9 @@
+# Horta Pedidos v4.15
+
+Leia primeiro **GUIA_V4_15_EDICAO_E_EXCLUSOES.md**. Entregas consignadas pendentes agora podem ser editadas e excluídas com auditoria. Apuração aceita datas futuras. As notas abaixo registram versões anteriores.
+
+---
+
 # Horta Pedidos v4.14 — consignação e menu
 
 Leia primeiro **GUIA_V4_14_CONSIGNACAO.md**. Esta versão substitui Pedido por rede e Importar pedidos por texto pelo fluxo Entregas → Informar vendidos → Fechamentos. Não converte nem apaga pedidos anteriores. Inclui a atualização visual do menu, versão junto ao operador e último backup confirmado.

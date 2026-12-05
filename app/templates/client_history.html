@@ -4,7 +4,7 @@
 <div class="page-head"><div><h1>Meus pedidos</h1><p>Histórico dos últimos pedidos de {{ client.trade_name or client.company_name }}.</p></div><a class="btn primary" href="/cliente/pedido">Fazer pedido</a></div>
 {% for o in orders %}
 <section class="panel">
-{% if o.status in ['CONSIGNMENT_PENDING','CONSIGNMENT_CLOSED'] %}<div class="alert info">Entrega consignada · {{ 'Fechada' if o.status=='CONSIGNMENT_CLOSED' else 'Pendente de apuração' }}. Valor entregue; a cobrança depende do fechamento.</div>{% elif o.status=='CONSIGNMENT_SALE' %}<div class="alert info">Fechamento consignado · valor efetivamente vendido. Não é uma nova entrega.</div>{% endif %}
+{% if o.status=='CONSIGNMENT_DELETED' %}<div class="alert warning">Entrega excluída. Sem separação ou cobrança.</div>{% elif o.status in ['CONSIGNMENT_PENDING','CONSIGNMENT_CLOSED'] %}<div class="alert info">Entrega consignada · {{ 'Fechada' if o.status=='CONSIGNMENT_CLOSED' else 'Pendente de apuração' }}. Valor entregue; a cobrança depende do fechamento.</div>{% elif o.status=='CONSIGNMENT_SALE' %}<div class="alert info">Fechamento consignado · valor efetivamente vendido. Não é uma nova entrega.</div>{% endif %}
   <div class="page-head">
     <div><b>{{ o.number }}</b><small>Referência: {{ o.reference_date.strftime('%d/%m/%Y') }} · Entrega {{ o.delivery_date.strftime('%d/%m/%Y') }}</small></div>
     <div class="actions"><strong>{{ o.total|brl }}</strong><a class="btn secondary tiny" href="/cliente/pedidos/{{ o.id }}">Ver / imprimir</a>{% if client_order_can_change(o) %}<a class="btn primary tiny" href="/cliente/pedido?delivery={{ o.delivery_date.isoformat() }}">Editar</a>{% endif %}</div>

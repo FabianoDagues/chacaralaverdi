@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import secrets
+from types import SimpleNamespace
 from fastapi import APIRouter, Request, Depends, HTTPException
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
@@ -13,7 +14,7 @@ from itsdangerous import URLSafeSerializer, BadSignature
 from .db import get_db
 from .config import SECRET_KEY
 from .models import (RetailNetwork, ClientNetwork, Client, Product, Availability, Order, OrderItem,
-                     Receivable, ConsignmentDelivery, ConsignmentSettlement)
+                     Receivable, ConsignmentDelivery, ConsignmentSettlement, OrderDeletionLog)
 from .network_logic import network_choices
 from .utils import today_local, tomorrow_local
 from .main import require_operator, templates, base_context, flash, reserved_by_product, client_block_reason, DELIVERY_STATUSES
@@ -69,6 +70,16 @@ def render(request, op, template, **values):
     return templates.TemplateResponse(template, base_context(request, operator=op, **values))
 
 
+def existing_delivery(db, company_id, branch_id, day):
+    return db.scalar(select(Order).where(Order.company_id==company_id, Order.client_id==branch_id,
+        Order.delivery_date==day, Order.status.in_(DELIVERY_STATUSES)).order_by(Order.id))
+
+
+def editable_delivery(db, order, nid):
+    link = db.get(ConsignmentDelivery, order.id) if order else None
+    return bool(link and link.network_id==nid and link.settlement_id is None and order.status=='CONSIGNMENT_PENDING' and order.receivable is None)
+
+
 def delivery_screen(request, db, op, nid, branch_id, day, draft=None, error=None):
     n = network_for(db, op, nid) if nid else None
     branches = db.scalars(select(Client).join(ClientNetwork, ClientNetwork.client_id == Client.id).where(
@@ -80,13 +91,36 @@ def delivery_screen(request, db, op, nid, branch_id, day, draft=None, error=None
     avail = db.scalars(select(Availability).join(Product).options(joinedload(Availability.product)).where(
         Availability.company_id == op.company_id, Availability.sale_date == day,
         Product.company_id == op.company_id, Product.is_active == True).order_by(Product.category, Product.name)).all() if client else []
-    reserved = reserved_by_product(db, op.company_id, day)
+    active_ids = {a.product_id for a in avail}
+    existing = existing_delivery(db, op.company_id, branch_id, day) if client else None
+    editable = editable_delivery(db, existing, nid)
+    if editable:
+        by_pid = {a.product_id:a for a in avail}
+        for item in existing.items:
+            a = by_pid.get(item.product_id)
+            if a:
+                # Render saved price without modifying the availability row.
+                by_pid[item.product_id] = SimpleNamespace(product_id=item.product_id, product=item.product,
+                    stock_limit=a.stock_limit, price_override=item.unit_price)
+            else:
+                by_pid[item.product_id] = SimpleNamespace(product_id=item.product_id, product=item.product,
+                    stock_limit=item.quantity, price_override=item.unit_price)
+        avail = list(by_pid.values())
+        if draft is None:
+            draft = {f'qty_{i.product_id}':str(int(i.quantity)) for i in existing.items}
+            draft['notes'] = existing.notes or ''
+    reserved = reserved_by_product(db, op.company_id, day, existing.id if editable else None)
     remaining = {a.product_id: max(D(a.stock_limit) - reserved.get(a.product_id, D(0)), D(0)) for a in avail if a.stock_limit is not None}
+    if editable:
+        for item in existing.items:
+            if item.product_id not in active_ids:
+                remaining[item.product_id] = item.quantity
     deliveries = db.scalars(select(Order).join(ConsignmentDelivery, ConsignmentDelivery.order_id == Order.id).where(
         Order.company_id == op.company_id, ConsignmentDelivery.network_id == nid).order_by(Order.id.desc()).limit(30)).all() if n else []
     return render(request, op, 'consignment_delivery.html', networks=network_choices(db, op.company_id), network=n,
-                  branches=branches, client=client, day=day, avail=avail, remaining=remaining, draft=draft or {}, error=error,
-                  deliveries=deliveries, token=token(op, 'delivery', network=nid, branch=branch_id, day=str(day), key=secrets.token_urlsafe(24)))
+                  branches=branches, client=client, day=day, avail=avail, remaining=remaining, draft=draft or {}, error=error, existing=existing, editable=editable,
+                  delete_token=token(op, "delete", order=existing.id, revision=existing.print_revision) if editable else None,
+                  deliveries=deliveries, token=token(op, 'delivery', network=nid, branch=branch_id, day=str(day), key=secrets.token_urlsafe(24), order=existing.id if editable else None, revision=existing.print_revision if editable else None))
 
 
 @router.get('/admin/consignacao/entregas')
@@ -107,14 +141,14 @@ async def delivery_post(request: Request, db: Session = Depends(get_db)):
     day = date.fromisoformat(data['day']); nid = data['network']; cid = data['branch']
     network = network_for(db, op, nid, lock=True)
     previous = db.scalar(select(ConsignmentDelivery).where(ConsignmentDelivery.company_id == op.company_id, ConsignmentDelivery.token == data['key']))
-    if previous:
+    if previous and not data.get('order'):
         return RedirectResponse(f'/admin/pedidos/{previous.order_id}', 303)
     def fail(message):
         db.rollback()
         response = delivery_screen(request, db, op, nid, cid, day, form, message)
         response.status_code = 400
         return response
-    if not network.active or day < today_local():
+    if not network.active or (day < today_local() and not data.get('order')):
         return fail('Matriz inativa ou data de entrega passada.')
     # All delivery/settlement writes lock the matrix before clients/availability.
     client = db.scalar(select(Client).join(ClientNetwork, ClientNetwork.client_id == Client.id).where(
@@ -126,10 +160,17 @@ async def delivery_post(request: Request, db: Session = Depends(get_db)):
     if not client.is_active or reason:
         return fail(reason or 'Filial inativa.')
     avail = db.scalars(select(Availability).where(Availability.company_id == op.company_id, Availability.sale_date == day).order_by(Availability.id).with_for_update()).all()
-    if db.scalar(select(Order.id).where(Order.company_id == op.company_id, Order.client_id == cid, Order.delivery_date == day, Order.status.in_(DELIVERY_STATUSES))):
-        return fail('Esta filial já tem pedido ou entrega nessa data. Nenhum registro foi substituído.')
-    reserved = reserved_by_product(db, op.company_id, day)
-    valid_ids = {a.product_id for a in avail}
+    existing = existing_delivery(db, op.company_id, cid, day)
+    if data.get('order'):
+        if not existing or existing.id != data['order'] or not editable_delivery(db, existing, nid):
+            return fail('Esta entrega não está mais disponível para edição. Pedidos fechados e pedidos normais são preservados.')
+        if existing.print_revision != data.get('revision'):
+            raise HTTPException(409, 'A entrega foi alterada em outra tela. Reabra o pedido para conferir as quantidades atuais.')
+    elif existing:
+        return fail('Já existe pedido nessa data. Selecione novamente a filial para carregar o pedido atualizado.')
+    reserved = reserved_by_product(db, op.company_id, day, existing.id if existing else None)
+    old_items = {i.product_id:i for i in existing.items} if existing else {}
+    valid_ids = {a.product_id for a in avail} | set(old_items)
     try:
         for key, value in form.items():
             if key.startswith('qty_') and integer(value or '0') and int(key[4:]) not in valid_ids:
@@ -139,28 +180,46 @@ async def delivery_post(request: Request, db: Session = Depends(get_db)):
             q = integer(form.get(f'qty_{a.product_id}', '0') or '0')
             if not q:
                 continue
+            old = old_items.get(a.product_id)
             if not a.product.is_active or a.product.company_id != op.company_id:
-                raise ValueError(f'{a.product.name}: produto inativo.')
+                if not old or q > old.quantity:
+                    raise ValueError(f'{a.product.name}: produto inativo; só é permitido manter ou reduzir a quantidade anterior.')
             if a.stock_limit is not None and reserved.get(a.product_id, D(0)) + q > a.stock_limit:
                 raise ValueError(f'{a.product.name}: estoque insuficiente para a quantidade solicitada.')
-            price = D(a.price_override if a.price_override is not None else a.product.default_price)
+            price = D(old.unit_price if old else (a.price_override if a.price_override is not None else a.product.default_price))
             if price < 0:
                 raise ValueError('O preço não pode ser negativo. Confira a disponibilidade.')
             items.append((a.product_id, q, price, (price * q).quantize(D('.01'))))
+        available_ids = {a.product_id for a in avail}
+        for pid, old in old_items.items():
+            if pid in available_ids:
+                continue
+            q = integer(form.get(f'qty_{pid}', '0') or '0')
+            if q > old.quantity:
+                raise ValueError(f'{old.product.name}: indisponível; só é permitido manter ou reduzir a quantidade anterior.')
+            if q:
+                items.append((pid,q,old.unit_price,(q*old.unit_price).quantize(D('.01'))))
         if sum((i[3] for i in items), D(0)) > D('9999999999.99'):
             raise ValueError('O total ultrapassa o limite monetário permitido.')
         if not items:
             raise ValueError('Informe pelo menos um produto.')
     except (ValueError, InvalidOperation) as exc:
         return fail(str(exc))
-    order = Order(company_id=op.company_id, client_id=cid, number='TMP-' + secrets.token_hex(12),
+    order = existing or Order(company_id=op.company_id, client_id=cid, number='TMP-' + secrets.token_hex(12),
                   delivery_date=day, status='CONSIGNMENT_PENDING', notes=(form.get('notes') or '').strip() or None,
                   total=sum((i[3] for i in items), D(0)))
     try:
-        db.add(order); db.flush(); order.number = f'CON-{day:%Y%m%d}-{order.id:05d}'
+        if existing:
+            order.items.clear(); db.flush()
+            order.print_revision += 1
+            order.total = sum((i[3] for i in items), D(0))
+            order.notes = (form.get('notes') or '').strip() or None
+        else:
+            db.add(order); db.flush(); order.number = f'CON-{day:%Y%m%d}-{order.id:05d}' 
         for pid, q, price, amount in items:
             order.items.append(OrderItem(product_id=pid, quantity=q, unit_price=price, total=amount))
-        db.add(ConsignmentDelivery(order_id=order.id, company_id=op.company_id, network_id=nid, operator_id=op.id, token=data['key']))
+        if not existing:
+            db.add(ConsignmentDelivery(order_id=order.id, company_id=op.company_id, network_id=nid, operator_id=op.id, token=data['key']))
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -195,8 +254,6 @@ def count_get(request: Request, network_id: int = 0, cutoff: date | None = None,
     if not op:
         return RedirectResponse('/login', 303)
     cutoff = cutoff or today_local()
-    if cutoff > today_local():
-        raise HTTPException(400, 'A apuração deve terminar hoje ou em data anterior.')
     n = network_for(db, op, network_id) if network_id else None
     orders, source, branches = pending(db, op, network_id, cutoff) if n else ([], [], [])
     draft = db.scalar(select(ConsignmentSettlement).where(ConsignmentSettlement.company_id == op.company_id,
@@ -218,8 +275,6 @@ async def count_post(request: Request, db: Session = Depends(get_db)):
     if draft:
         return RedirectResponse(f'/admin/consignacao/fechamentos/{draft.id}', 303)
     cutoff = date.fromisoformat(data['cutoff'])
-    if cutoff > today_local():
-        raise HTTPException(400, 'Data de apuração inválida.')
     orders, source, branches = pending(db, op, n.id, cutoff)
     if digest(source) != data['fingerprint'] or not orders:
         raise HTTPException(409, 'As entregas pendentes mudaram. Reabra a apuração antes de informar os vendidos.')
@@ -356,3 +411,43 @@ async def closing_discard(sid: int, request: Request, db: Session = Depends(get_
         raise HTTPException(409, 'Só é possível descartar uma prévia ainda não confirmada.')
     s.status = 'DESCARTADO'; db.commit()
     return RedirectResponse(f'/admin/consignacao/apuracao?network_id={s.network_id}&cutoff={s.cutoff}', 303)
+
+
+@router.post('/admin/consignacao/entregas/{order_id}/excluir')
+async def delete_delivery(order_id:int, request:Request, db:Session=Depends(get_db)):
+    op=require_operator(request,db)
+    if not op:return RedirectResponse('/login',303)
+    form=await request.form(); data=signed(form.get('token',''),op,'delete')
+    if data.get('order')!=order_id or form.get('confirmation')!='yes':
+        raise HTTPException(400,'Confirme a exclusão do pedido.')
+    link=db.scalar(select(ConsignmentDelivery).where(ConsignmentDelivery.order_id==order_id,ConsignmentDelivery.company_id==op.company_id))
+    if not link:raise HTTPException(404)
+    network_for(db,op,link.network_id,lock=True)
+    order=db.get(Order,order_id);db.refresh(order);db.refresh(link)
+    if order.status=='CONSIGNMENT_DELETED':
+        return RedirectResponse('/admin/consignacao/exclusoes',303)
+    if not editable_delivery(db,order,link.network_id):
+        raise HTTPException(409,'Entrega fechada ou com cobrança não pode ser excluída.')
+    if order.print_revision!=data.get('revision'):
+        raise HTTPException(409,'O pedido foi alterado. Reabra e confira antes de excluir.')
+    # Logical deletion keeps the complete historical record; excluded statuses reserve no stock.
+    snapshot=dict(number=order.number,branch=order.client.trade_name or order.client.company_name,
+        client_id=order.client_id,day=str(order.delivery_date),total=str(order.total),notes=order.notes,
+        items=[dict(product_id=i.product_id,name=i.product.name,quantity=str(i.quantity),price=str(i.unit_price),total=str(i.total)) for i in order.items])
+    db.add(OrderDeletionLog(company_id=op.company_id,order_id=order.id,operator_id=op.id,
+        operator_name=op.name,snapshot=packed(snapshot)))
+    order.status='CONSIGNMENT_DELETED';order.print_revision+=1
+    db.commit()
+    flash(request,'Entrega excluída. Estoque liberado e exclusão registrada no histórico.')
+    return RedirectResponse(f'/admin/consignacao/entregas?network_id={link.network_id}&branch_id={order.client_id}&target={order.delivery_date}',303)
+
+
+@router.get('/admin/consignacao/exclusoes')
+def deletion_log(request:Request,db:Session=Depends(get_db)):
+    op=require_operator(request,db)
+    if not op:return RedirectResponse('/login',303)
+    from .config import TZ
+    from datetime import timezone
+    rows=[(r,json.loads(r.snapshot),r.deleted_at.replace(tzinfo=timezone.utc).astimezone(TZ)) for r in db.scalars(
+        select(OrderDeletionLog).where(OrderDeletionLog.company_id==op.company_id).order_by(OrderDeletionLog.id.desc())).all()]
+    return render(request,op,'consignment_deletions.html',rows=rows)
