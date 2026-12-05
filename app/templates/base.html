@@ -30,6 +30,7 @@
       <a class="{% if request.url.path.startswith('/admin/receber') %}active{% endif %}" href="/admin/receber"><span>R$</span> Contas a receber</a>
       <a class="{% if request.url.path.startswith('/admin/lembretes') %}active{% endif %}" href="/admin/lembretes"><span>◷</span> Lembretes</a>
 
+      <a href="/admin/redes">Matrizes e filiais</a><a href="/admin/pedidos-rede">Pedido por rede</a>
       <div class="sidebar-section-title">Administração</div>
       <a class="{% if request.url.path.startswith('/admin/empresa') %}active{% endif %}" href="/admin/empresa"><span>⌂</span> Empresa</a>
       <a class="{% if request.url.path.startswith('/admin/usuarios') %}active{% endif %}" href="/admin/usuarios"><span>⚙</span> Operadores</a>
@@ -37,6 +38,7 @@
 
       <div class="sidebar-section-title">Relatórios</div>
       <a class="{% if request.url.path.startswith('/admin/relatorios/colheita') %}active{% endif %}" href="/admin/relatorios/colheita"><span>🌿</span> Total para colher</a>
+      <a href="/admin/relatorios/redes">Totais por matriz e filial</a>
       <a href="/admin/relatorios/pedidos">Pedidos por data e cliente</a>
       <a class="{% if request.url.path.startswith('/admin/relatorios/vendas') %}active{% endif %}" href="/admin/relatorios/vendas"><span>▤</span> Vendas</a>
       <a class="{% if request.url.path.startswith('/admin/relatorios/inadimplentes') %}active{% endif %}" href="/admin/relatorios/inadimplentes"><span>!</span> Inadimplentes</a>

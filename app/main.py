@@ -28,6 +28,7 @@ from .config import (
     WHATSAPP_API_BASE, WHATSAPP_API_VERSION, WHATSAPP_PHONE_NUMBER_ID,
     WHATSAPP_ACCESS_TOKEN, WHATSAPP_TEMPLATE_NAME, WHATSAPP_TEMPLATE_LANG
 )
+from .network_logic import network_choices, client_network_id, validate_network, assign_network
 from .db import Base, engine, SessionLocal, get_db
 from .models import (Company, User, Product, Client, Availability, Order, OrderItem, Receivable, PasswordResetToken,
     Receipt, ReceiptItem, ReminderSettings, ReminderLog)
@@ -1135,7 +1136,7 @@ def clients_list(request: Request, db: Session = Depends(get_db)):
     clients=db.scalars(select(Client).where(Client.company_id==operator.company_id).order_by(Client.is_active.desc(),Client.company_name)).all()
     rows=[]
     for c in clients:
-        reason=client_block_reason(db,c); rows.append({'client':c,'block_reason':reason})
+        reason=client_block_reason(db,c); rows.append({'client':c,'block_reason':reason,'network_id':client_network_id(db,c.id)})
     db.commit()
     return templates.TemplateResponse('clients.html',base_context(request,operator=operator,rows=rows))
 
@@ -1144,7 +1145,7 @@ def clients_list(request: Request, db: Session = Depends(get_db)):
 def client_new_get(request: Request, db: Session=Depends(get_db)):
     operator=require_operator(request,db)
     if not operator:return RedirectResponse('/login',303)
-    return templates.TemplateResponse('client_form.html',base_context(request,operator=operator,client=None))
+    return templates.TemplateResponse('client_form.html',base_context(request,operator=operator,client=None,networks=network_choices(db,operator.company_id),network_id=0))
 
 
 @app.post('/admin/clientes/novo')
@@ -1155,8 +1156,12 @@ async def client_new_post(request: Request, db: Session=Depends(get_db)):
     if len(password)<8:
         flash(request,'A senha inicial deve ter no mínimo 8 caracteres.','error'); return RedirectResponse('/admin/clientes/novo',303)
     c=Client(company_id=operator.company_id, company_name=form.get('company_name','').strip(),trade_name=form.get('trade_name','').strip() or None,document=form.get('document','').strip() or None,contact_name=form.get('contact_name','').strip() or None,email=form.get('email','').strip().lower(),password_hash=hash_password(password),phone=form.get('phone','').strip() or None,whatsapp=form.get('whatsapp','').strip() or None,address=form.get('address','').strip() or None,city=form.get('city','').strip() or None,state=form.get('state','').strip().upper() or None,zip_code=form.get('zip_code','').strip() or None,payment_terms_days=int(form.get('payment_terms_days') or 7),credit_limit=parse_decimal(form.get('credit_limit')) if form.get('credit_limit','').strip() else None,manual_blocked=form.get('manual_blocked')=='on',blocked_reason=form.get('blocked_reason','').strip() or None,is_active=form.get('is_active')=='on',reminder_enabled=form.get('reminder_enabled')=='on')
+    network_id=validate_network(db,operator.company_id,form.get('network_id'))
     db.add(c)
-    try:db.commit()
+    try:
+        db.flush()
+        assign_network(db,c,network_id)
+        db.commit()
     except IntegrityError:db.rollback();flash(request,'Já existe um cliente com esse e-mail.','error');return RedirectResponse('/admin/clientes/novo',303)
     flash(request,'Cliente cadastrado com sucesso.')
     return RedirectResponse('/admin/clientes',303)
@@ -1168,7 +1173,7 @@ def client_edit_get(client_id:int,request:Request,db:Session=Depends(get_db)):
     if not operator:return RedirectResponse('/login',303)
     client=db.get(Client,client_id)
     if not client or client.company_id != operator.company_id:raise HTTPException(404)
-    return templates.TemplateResponse('client_form.html',base_context(request,operator=operator,client=client))
+    return templates.TemplateResponse('client_form.html',base_context(request,operator=operator,client=client,networks=network_choices(db,operator.company_id),network_id=client_network_id(db,client.id)))
 
 
 @app.post('/admin/clientes/{client_id}/editar')
@@ -1178,6 +1183,8 @@ async def client_edit_post(client_id:int,request:Request,db:Session=Depends(get_
     c=db.get(Client,client_id)
     if not c or c.company_id != operator.company_id:raise HTTPException(404)
     form=await request.form()
+    network_id=validate_network(db,operator.company_id,form.get('network_id'))
+    assign_network(db,c,network_id)
     old_terms=int(c.payment_terms_days or 0)
     try:
         new_terms=max(0,min(365,int(form.get('payment_terms_days') or 0)))
@@ -1223,7 +1230,7 @@ def client_delete(client_id:int,request:Request,db:Session=Depends(get_db)):
     if used:
         c.is_active=False;flash(request,'Cliente possui histórico e foi desativado para preservar os relatórios.')
     else:
-        db.query(PasswordResetToken).filter(PasswordResetToken.client_id==client_id).delete();db.delete(c);flash(request,'Cliente excluído.')
+        assign_network(db,c,0);db.query(PasswordResetToken).filter(PasswordResetToken.client_id==client_id).delete();db.delete(c);flash(request,'Cliente excluído.')
     db.commit();return RedirectResponse('/admin/clientes',303)
 
 # ------------------------ USUÁRIOS / OPERADORES CRUD ------------------------
@@ -1694,3 +1701,7 @@ def report_diagnostics(request:Request,start:str|None=None,end:str|None=None,db:
     active_clients=db.scalars(select(Client).where(Client.company_id==operator.company_id, Client.is_active==True)).all();buyers=set(o.client_id for o in orders);inactive_period=[c for c in active_clients if c.id not in buyers]
     open_rec=db.scalars(select(Receivable).where(Receivable.company_id==operator.company_id, Receivable.status!='PAGO')).all();open_total=sum((receivable_outstanding(r) for r in open_rec),Decimal('0'))
     return templates.TemplateResponse('report_diagnostics.html',base_context(request,operator=operator,start=s,end=e,total=total,avg=avg,order_count=len(orders),daily=daily,inactive_period=inactive_period,open_total=open_total))
+
+# Retaguarda de redes; rotas independentes do portal do cliente.
+from .network_routes import router as network_router
+app.include_router(network_router)

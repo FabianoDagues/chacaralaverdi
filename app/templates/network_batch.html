@@ -1,0 +1,3 @@
+{% extends 'base.html' %}{% block content %}<h1>Pedidos gerados — {{ network.name }}</h1><p>Lançamento {{ batch.id }} · Entrega {{ batch.delivery_date.strftime('%d/%m/%Y') }}</p>
+<table><thead><tr><th>Filial</th><th>Pedido</th><th>Total</th><th></th></tr></thead><tbody>{% for o in orders %}<tr><td>{{ o.client.trade_name or o.client.company_name }}</td><td><a href="/admin/pedidos/{{ o.id }}">{{ o.number }}</a></td><td>{{ o.total|brl }}</td><td><a target="_blank" href="/admin/pedidos/{{ o.id }}/romaneio">Imprimir romaneio</a></td></tr>{% endfor %}</tbody></table><a href="/admin/pedidos-rede?network_id={{ network.id }}">Novo lançamento</a>
+{% endblock %}

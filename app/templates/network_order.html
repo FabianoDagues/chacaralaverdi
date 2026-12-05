@@ -1,0 +1,14 @@
+{% extends 'base.html' %}{% block content %}<h1>Pedido por matriz e filiais</h1>
+<form class="filter-row" method="get"><label>Matriz<select name="network_id" required><option value="">Selecione</option>{% for n in networks %}<option value="{{ n.id }}" {% if network and network.id==n.id %}selected{% endif %}>{{ n.name }}{% if not n.active %} (inativa){% endif %}</option>{% endfor %}</select></label><label>Entrega<input type="date" name="target" value="{{ day.isoformat() }}" min="{{ today.isoformat() }}" required></label><button class="btn secondary">Carregar filiais e produtos</button></form>
+{% if error %}<div class="alert error">{{ error }} Nenhum pedido deste envio foi gravado.</div>{% endif %}
+{% if network %}
+<h2>{{ network.name }} — entrega {{ day.strftime('%d/%m/%Y') }}</h2>
+<p>Selecione as filiais e preencha suas quantidades. O envio cria pedidos separados, sem substituir pedidos existentes. O saldo é compartilhado por todos os clientes da data.</p>
+{% if avail and branches and network.active %}
+<form method="post"><input type="hidden" name="token" value="{{ token }}">
+<div class="panel table-wrap"><table><thead><tr><th>Filial</th>{% for a in avail %}<th>{{ a.product.name }} ({{ a.product.unit }})<br>{{ (a.price_override if a.price_override is not none else a.product.default_price)|brl }}<br>Saldo: {{ remaining[a.product_id]|qty if remaining[a.product_id] is not none else 'sem limite' }}</th>{% endfor %}</tr></thead><tbody>
+{% for c in branches %}<tr><td><label><input type="checkbox" name="branch_id" value="{{ c.id }}" {% if draft.getlist is defined and (c.id|string) in draft.getlist('branch_id') %}checked{% endif %} {% if c.id in existing or not c.is_active %}disabled{% endif %}>{{ c.trade_name or c.company_name }}</label>{% if c.id in existing %}<small>Já tem pedido na data</small>{% elif not c.is_active %}<small>Cliente inativo</small>{% endif %}</td>
+{% for a in avail %}<td><input type="number" min="0" step="1" max="999999999" name="q_{{ c.id }}_{{ a.product_id }}" value="{{ draft.get('q_'~c.id~'_'~a.product_id,'0') }}" aria-label="{{ c.company_name }}: {{ a.product.name }}" {% if c.id in existing or not c.is_active %}disabled{% endif %} style="min-width:90px"></td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
+<label>Observação para todos os pedidos<textarea name="notes">{{ draft.get('notes','') }}</textarea></label>
+<button class="btn primary">Gerar pedidos das filiais selecionadas</button></form>
+{% else %}<p class="panel">Confira se a matriz está ativa, possui filiais e tem produtos liberados na Disponibilidade para a data escolhida.</p>{% endif %}{% endif %}{% endblock %}

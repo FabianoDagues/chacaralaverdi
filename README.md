@@ -1,3 +1,7 @@
+# Horta Pedidos v4.11
+
+Matrizes, filiais e pedido de rede na retaguarda, base v4.10. Leia GUIA_ATUALIZACAO_V4_11.md antes de publicar, especialmente a etapa de backup real.
+
 # Atualização v4.10 — impressão de totais por data
 Inclui a v4.9 consolidada e mantém os botões +/−.
 No dashboard, Totais por produto tem filtro próprio por data de entrega. O botão Imprimir por data usa a data preenchida mesmo sem clicar antes em Consultar.

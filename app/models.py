@@ -230,3 +230,37 @@ class ReminderLog(Base):
     sent_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     company = relationship('Company')
     client = relationship('Client')
+
+
+class RetailNetwork(Base):
+    __tablename__ = 'retail_networks'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    name: Mapped[str] = mapped_column(String(180))
+    document: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    contact: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class ClientNetwork(Base):
+    __tablename__ = 'client_networks'
+    client_id: Mapped[int] = mapped_column(ForeignKey('clients.id'), primary_key=True)
+    network_id: Mapped[int] = mapped_column(ForeignKey('retail_networks.id'), index=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+
+
+class NetworkBatch(Base):
+    __tablename__ = 'network_batches'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token: Mapped[str] = mapped_column(String(80), unique=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'))
+    network_id: Mapped[int] = mapped_column(ForeignKey('retail_networks.id'))
+    operator_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    delivery_date: Mapped[date] = mapped_column(Date)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class NetworkBatchOrder(Base):
+    __tablename__ = 'network_batch_orders'
+    batch_id: Mapped[int] = mapped_column(ForeignKey('network_batches.id'), primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey('orders.id', ondelete='CASCADE'), primary_key=True)
