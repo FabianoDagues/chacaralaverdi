@@ -1,3 +1,7 @@
+# Horta Pedidos v4.16
+
+Leia GUIA_V4_16_CORRECAO_APURACAO.md. Correção da apuração preserva vendidos e o relatório traz total destacado por filial. Notas de versões anteriores abaixo.
+
 # Horta Pedidos v4.15
 
 Leia primeiro **GUIA_V4_15_EDICAO_E_EXCLUSOES.md**. Entregas consignadas pendentes agora podem ser editadas e excluídas com auditoria. Apuração aceita datas futuras. As notas abaixo registram versões anteriores.

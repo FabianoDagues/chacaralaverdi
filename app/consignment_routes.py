@@ -249,7 +249,7 @@ def pending(db, op, nid, cutoff):
 
 
 @router.get('/admin/consignacao/apuracao')
-def count_get(request: Request, network_id: int = 0, cutoff: date | None = None, db: Session = Depends(get_db)):
+def count_get(request: Request, network_id: int = 0, cutoff: date | None = None, restore_id: int = 0, db: Session = Depends(get_db)):
     op = require_operator(request, db)
     if not op:
         return RedirectResponse('/login', 303)
@@ -258,8 +258,18 @@ def count_get(request: Request, network_id: int = 0, cutoff: date | None = None,
     orders, source, branches = pending(db, op, network_id, cutoff) if n else ([], [], [])
     draft = db.scalar(select(ConsignmentSettlement).where(ConsignmentSettlement.company_id == op.company_id,
         ConsignmentSettlement.network_id == network_id, ConsignmentSettlement.status == 'PREVIA')) if n else None
+    values = {}; recovered = False; recovery_changed = False
+    if restore_id:
+        previous = settlement_for(db, op, restore_id)
+        if previous.network_id != network_id or previous.cutoff != cutoff or previous.status != 'DESCARTADO':
+            raise HTTPException(400, 'Esta apuração não corresponde à matriz e à data selecionadas ou não está disponível para correção.')
+        saved = json.loads(previous.snapshot)
+        values = {f"sold_{b['id']}_{p['id']}": str(p['sold']) for b in saved['branches'] for p in b['products']}
+        recovered = True
+        recovery_changed = digest(saved['source']) != digest(source)
     return render(request, op, 'consignment_count.html', networks=network_choices(db, op.company_id), network=n,
                   cutoff=cutoff, branches=branches, pending_count=len(orders), draft=draft,
+                  values=values, recovered=recovered, recovery_changed=recovery_changed,
                   token=token(op, 'count', network=network_id, cutoff=str(cutoff), fingerprint=digest(source)))
 
 
@@ -410,7 +420,7 @@ async def closing_discard(sid: int, request: Request, db: Session = Depends(get_
     if s.status != 'PREVIA':
         raise HTTPException(409, 'Só é possível descartar uma prévia ainda não confirmada.')
     s.status = 'DESCARTADO'; db.commit()
-    return RedirectResponse(f'/admin/consignacao/apuracao?network_id={s.network_id}&cutoff={s.cutoff}', 303)
+    return RedirectResponse(f'/admin/consignacao/apuracao?network_id={s.network_id}&cutoff={s.cutoff}&restore_id={s.id}', 303)
 
 
 @router.post('/admin/consignacao/entregas/{order_id}/excluir')

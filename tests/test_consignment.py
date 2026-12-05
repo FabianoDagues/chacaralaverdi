@@ -140,7 +140,7 @@ class Tests(unittest.TestCase):
         with SessionLocal() as db:
             db.add(BackupRun(completed_at=datetime.utcnow(),object_key='test',sha256='a'*64,size_bytes=100));db.commit()
         page=self.web.get('/admin').text
-        self.assertIn('v4.15',page);self.assertIn('(Brasília)',page)
+        self.assertIn('v4.16',page);self.assertIn('(Brasília)',page)
         with patch('app.main.startup_reminder_worker'):
             startup();startup()
         self.assertEqual(self.legacy(),self.original)
@@ -200,5 +200,32 @@ class Tests(unittest.TestCase):
         edit=self.form(0,4,15)
         self.assertEqual(self.web.post('/admin/consignacao/entregas',data=edit).status_code,200)
         self.assertEqual(self.web.post('/admin/consignacao/entregas',data=self.form(0,4,16)).status_code,400)
+
+    def test_08_correction_preserves_other_branches_and_zero(self):
+        day=today_local()+timedelta(days=5)
+        for idx in [0,1]:self.web.post('/admin/consignacao/entregas',data=self.form(idx,5,10))
+        # Include every pending line up to the future cutoff.
+        page=self.web.get(f'/admin/consignacao/apuracao?network_id={self.nid}&cutoff={day}')
+        fields=set(re.findall(r'name="(sold_[0-9]+_[0-9]+)"',page.text))
+        values={k:'0' for k in fields};values[f'sold_{self.cids[1]}_{self.pid}']='5'
+        preview=self.web.post('/admin/consignacao/apuracao',data={'token':self.token(page),**values})
+        self.assertEqual(preview.status_code,200,preview.text)
+        with SessionLocal() as db:before=db.scalar(select(func.count(Receivable.id)))
+        restored=self.web.post(preview.url.path+'/descartar',data={'token':self.token(preview)})
+        self.assertEqual(restored.status_code,200,restored.text)
+        for key,value in values.items():self.assertIn(f'name="{key}" value="{value}"',restored.text)
+        self.assertIn('foram recuperados',restored.text)
+        # Refresh keeps the same values; only one branch is corrected.
+        self.assertIn(f'name="sold_{self.cids[1]}_{self.pid}" value="5"',self.web.get(str(restored.url)).text)
+        values[f'sold_{self.cids[0]}_{self.pid}']='2'
+        new=self.web.post('/admin/consignacao/apuracao',data={'token':self.token(restored),**values})
+        self.assertEqual(new.status_code,200,new.text)
+        with SessionLocal() as db:
+            saved=json.loads(db.scalar(select(ConsignmentSettlement).order_by(ConsignmentSettlement.id.desc())).snapshot)
+            actual={f"sold_{b['id']}_{p['id']}":str(p['sold']) for b in saved['branches'] for p in b['products']}
+            self.assertEqual(actual,values);self.assertEqual(db.scalar(select(func.count(Receivable.id))),before)
+        report=self.web.get(f'/admin/relatorios/redes?network_id={self.nid}&start={day}&end={day}')
+        self.assertEqual(report.status_code,200)
+        for idx in [0,1]:self.assertIn('Total geral da filial — Loja '+str(idx),report.text)
 
 if __name__=='__main__':unittest.main(verbosity=2)
