@@ -179,3 +179,7 @@ Administradores têm a tela **Manutenção** para apagar movimentações de test
 - Prorrogação de vencimento visível nas contas em aberto.
 - Recalculo opcional dos vencimentos em aberto ao alterar o prazo de pagamento do cliente.
 - Contas pagas nunca são recalculadas.
+
+## v4.19 — Backup administrativo
+
+Veja `GUIA_V4_19_BACKUP.md` para preparar o volume dedicado, ativar backup diário e baixar cópias. A rotina externa S3 anterior continua disponível. Não publique sem backup prévio validado.

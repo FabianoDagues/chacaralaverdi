@@ -140,7 +140,7 @@ class Tests(unittest.TestCase):
         with SessionLocal() as db:
             db.add(BackupRun(completed_at=datetime.utcnow(),object_key='test',sha256='a'*64,size_bytes=100));db.commit()
         page=self.web.get('/admin').text
-        self.assertIn('v4.18',page);self.assertIn('(Brasília)',page)
+        self.assertIn('v4.19',page);self.assertIn('(Brasília)',page)
         with patch('app.main.startup_reminder_worker'):
             startup();startup()
         self.assertEqual(self.legacy(),self.original)
