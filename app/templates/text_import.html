@@ -1,0 +1,18 @@
+{% extends 'base.html' %}{% block content %}
+<h1>Importar pedidos por texto</h1>
+<p>Cole um ou mais pedidos: nome fantasia, razão social ou CNPJ do cliente, seguido de uma linha por produto com quantidade e nome. Espaços extras, acentos e maiúsculas são reconhecidos.</p>
+<form method="post" action="/admin/importar-texto/analisar" id="text-form" class="panel">
+<div class="filter-row"><label>Data de entrega<input type="date" name="target" value="{{ day.isoformat() }}" min="{{ today.isoformat() }}" required></label>
+<label>Matriz (opcional, para distinguir lojas com o mesmo nome)<select name="network_id"><option value="0">Todos os clientes</option>{% for n in networks %}<option value="{{ n.id }}" {% if network_id==n.id %}selected{% endif %}>{{ n.name }}</option>{% endfor %}</select></label></div>
+<label>Pedidos<textarea name="source" rows="18" maxlength="50000" required placeholder="Loja 12&#10;18 de alface crespa&#10;60 cebolinha&#10;&#10;Loja 10&#10;18 de alface crespa&#10;60 cebolinha">{{ source }}</textarea></label>
+<button class="btn primary">Analisar pedidos</button><p>Usaremos o preço cadastrado para a entrega. Nenhum pedido é criado nesta etapa.</p>
+</form>
+{% if errors %}<section class="alert error"><strong>Corrija as pendências e analise novamente. Nenhum pedido foi criado.</strong><ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul></section>{% endif %}
+{% if preview %}<section id="preview"><h2>Prévia — entrega {{ day.strftime('%d/%m/%Y') }}</h2>
+{% for row in preview %}<div class="panel"><h3>{{ row.client.trade_name or row.client.company_name }}</h3><p>{{ row.client.company_name }} · {{ row.client.document or 'CNPJ não informado' }}</p>
+<table><thead><tr><th>Produto do cadastro</th><th>Quantidade</th><th>Unidade</th><th>Preço</th><th>Total</th></tr></thead><tbody>
+{% for item in row['items'] %}<tr><td>{{ item.name }}</td><td>{{ item.quantity }}</td><td>{{ item.unit }}</td><td>{{ item.price|brl }}</td><td>{{ item.total|brl }}</td></tr>{% endfor %}</tbody></table><strong>Total: {{ row.total|brl }}</strong></div>{% endfor %}
+{% if token %}<form method="post" action="/admin/importar-texto/confirmar" id="confirmation"><input type="hidden" name="token" value="{{ token }}"><p>Confirme os clientes, a data e as quantidades acima. O estoque será conferido novamente. Se houver alguma pendência, nenhum pedido deste envio será salvo.</p><button class="btn primary">Confirmar e criar {{ preview|length }} pedido(s)</button></form>{% endif %}
+</section>{% endif %}
+<script>document.getElementById('text-form').addEventListener('input',()=>{const p=document.getElementById('preview');if(p)p.hidden=true;});</script>
+{% endblock %}

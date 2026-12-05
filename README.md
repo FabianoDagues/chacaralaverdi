@@ -1,3 +1,7 @@
+# Horta Pedidos v4.12
+
+Importação de pedidos por texto na retaguarda. Veja GUIA_IMPORTACAO_TEXTO_V4_12.md. Inclui as funções de matrizes e filiais da v4.11.
+
 # Horta Pedidos v4.11
 
 Matrizes, filiais e pedido de rede na retaguarda, base v4.10. Leia GUIA_ATUALIZACAO_V4_11.md antes de publicar, especialmente a etapa de backup real.

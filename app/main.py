@@ -1705,3 +1705,6 @@ def report_diagnostics(request:Request,start:str|None=None,end:str|None=None,db:
 # Retaguarda de redes; rotas independentes do portal do cliente.
 from .network_routes import router as network_router
 app.include_router(network_router)
+
+from .text_routes import router as text_router
+app.include_router(text_router)

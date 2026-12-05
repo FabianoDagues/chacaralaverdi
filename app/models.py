@@ -264,3 +264,14 @@ class NetworkBatchOrder(Base):
     __tablename__ = 'network_batch_orders'
     batch_id: Mapped[int] = mapped_column(ForeignKey('network_batches.id'), primary_key=True)
     order_id: Mapped[int] = mapped_column(ForeignKey('orders.id', ondelete='CASCADE'), primary_key=True)
+
+
+class TextImport(Base):
+    __tablename__ = 'text_imports'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token: Mapped[str] = mapped_column(String(80), unique=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'))
+    operator_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    delivery_date: Mapped[date] = mapped_column(Date)
+    order_ids: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

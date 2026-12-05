@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block content %}<h1>Importação não concluída</h1><p>Nenhum pedido deste envio foi gravado. Os dados mudaram desde a análise:</p><ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul><button class="btn secondary" onclick="history.back()">Voltar à prévia e analisar novamente</button><a href="/admin/importar-texto">Nova importação</a>{% endblock %}
