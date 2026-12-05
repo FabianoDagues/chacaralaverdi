@@ -5,7 +5,7 @@ import secrets
 from datetime import datetime
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
-from . import backup_manager as manager
+from . import backup_manager as manager, restore_manager
 from .config import ADMIN_EMAIL, TZ
 from .db import get_db
 
@@ -33,17 +33,23 @@ def page(request: Request, db=Depends(get_db)):
     operator = administrator(request, db)
     token = request.session.setdefault('backup_csrf', secrets.token_urlsafe(32))
     config, rows, status, error = manager.DEFAULTS.copy(), [], {}, None
+    restore_status = {}
     try:
         root = manager.folder()
         config, rows = manager.settings(root), manager.history(root)
         status = manager.read_json(root / 'status.json', {})
+        restore_status = manager.read_json(root / 'restore-status.json', {})
+        if restore_status.get('state') == 'running':
+            with manager.lock(root) as acquired:
+                if acquired:
+                    restore_status.update(state='error', message='Execução interrompida; confira o destino antes de tentar novamente.')
         if status.get('state') == 'running':
             with manager.lock(root) as acquired:
                 if acquired:
                     status.update(state='error', message='Execução interrompida ou não concluída. Faça novo backup.')
     except Exception as exc:
         error = str(exc) if type(exc) is RuntimeError else 'Não foi possível ler o volume de backup.'
-    return templates.TemplateResponse(request=request, name='backups.html', context=base_context(request, operator=operator, token=token, config=config, backups=rows, status=status, error=error))
+    return templates.TemplateResponse(request=request, name='backups.html', context=base_context(request, operator=operator, token=token, config=config, backups=rows, status=status, error=error, diagnostics=manager.diagnostics(), restore_status=restore_status, restore_configured=restore_manager.target_configured()))
 
 
 @router.post('/configurar')
@@ -74,6 +80,20 @@ def download(name: str, request: Request, db=Depends(get_db)):
     path = root / name
     if not path.is_file() or not (root / (name+'.json')).is_file(): raise HTTPException(404)
     return FileResponse(path, filename=name, media_type='application/octet-stream', headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+
+
+@router.post('/restaurar')
+def restore(request: Request, tasks: BackgroundTasks, token: str=Form(...), name: str=Form(...), confirmation: str=Form(...), db=Depends(get_db)):
+    operator = administrator(request, db); csrf(request, token)
+    if confirmation != 'RESTAURAR EM BANCO SEPARADO':
+        raise HTTPException(400, 'Confirmação incorreta.')
+    try:
+        restore_manager.target_env()
+        restore_manager.verified_file(manager.folder(), name)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from None
+    tasks.add_task(restore_manager.restore, name, f'{operator.name} (#{operator.id})')
+    return RedirectResponse('/admin/backups',303)
 
 
 async def worker():

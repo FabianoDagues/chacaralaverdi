@@ -42,7 +42,7 @@ class BackupManagerTests(unittest.TestCase):
             self.assertTrue(first)
             with m.lock(self.root) as second:self.assertFalse(second)
     def test_volume_required(self):
-        with patch.dict(os.environ,{'BACKUP_VOLUME_PATH':str(self.root)}):
+        with patch.dict(os.environ,{'BACKUP_VOLUME_PATH':str(self.root),'RAILWAY_VOLUME_MOUNT_PATH':''}):
             with self.assertRaises(RuntimeError):m.folder()
     def test_admin_routes(self):
         with patch.object(m,'folder',return_value=self.root),patch.object(m,'pg_env',return_value={}),patch.object(m,'command',side_effect=self.fake_command):
@@ -53,6 +53,8 @@ class BackupManagerTests(unittest.TestCase):
                 r=client.get('/admin/backups');self.assertEqual(r.status_code,200)
                 token=re.search(r'name="token" value="([^"]+)"',r.text).group(1)
                 self.assertEqual(client.post('/admin/backups/executar',data={'token':'bad'}).status_code,403)
+                self.assertEqual(client.post('/admin/backups/restaurar',data={'token':'bad','name':'bad','confirmation':'RESTAURAR EM BANCO SEPARADO'}).status_code,403)
+                self.assertEqual(client.post('/admin/backups/restaurar',data={'token':token,'name':'bad','confirmation':'errada'}).status_code,400)
                 self.assertEqual(client.post('/admin/backups/executar',data={'token':token},follow_redirects=False).status_code,303)
                 row=m.history(self.root)[0];self.assertEqual(client.get('/admin/backups/baixar/'+row['name']).content,b'PGDMP-test')
                 with SessionLocal() as db:

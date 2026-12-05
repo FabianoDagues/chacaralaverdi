@@ -183,3 +183,6 @@ Administradores têm a tela **Manutenção** para apagar movimentações de test
 ## v4.19 — Backup administrativo
 
 Veja `GUIA_V4_19_BACKUP.md` para preparar o volume dedicado, ativar backup diário e baixar cópias. A rotina externa S3 anterior continua disponível. Não publique sem backup prévio validado.
+
+## v4.20 — Reconhecimento do volume Railway e restauração isolada
+Veja `GUIA_V4_20_BACKUP_RESTAURACAO.md`. O backup reconhece a variável nativa do volume e mostra diagnóstico; a recuperação exige um destino PostgreSQL vazio e separado. Não sobrescreve a produção.

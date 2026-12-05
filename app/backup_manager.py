@@ -16,20 +16,61 @@ NAME = re.compile(r'horta-\d{8}T\d{12}Z\.dump')
 DEFAULTS = {'enabled': True, 'hour': '00:00'}
 
 
-def folder():
-    raw = os.getenv('BACKUP_VOLUME_PATH', '').strip()
+def mounted(path):
+    # Linux mountinfo also detects bind mounts. Never accept the root filesystem.
+    if path == Path('/'):
+        return False
+    if path.is_mount():
+        return True
+    try:
+        return str(path) in [line.split()[4].replace('\\040', ' ') for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+    except OSError:
+        return False
+
+
+def mount_path():
+    custom = os.getenv('BACKUP_VOLUME_PATH', '').strip()
+    native = os.getenv('RAILWAY_VOLUME_MOUNT_PATH', '').strip()
+    raw = custom or native
     if not raw or not os.path.isabs(raw):
-        raise RuntimeError('Configure BACKUP_VOLUME_PATH em um volume persistente.')
+        raise RuntimeError('Configure BACKUP_VOLUME_PATH ou monte um volume Railway (RAILWAY_VOLUME_MOUNT_PATH).')
     mount = Path(raw).resolve()
-    if not mount.is_mount():
-        # Bind mounts on the same filesystem may not be detected by is_mount.
-        mounts = [line.split()[4].replace('\\040', ' ') for line in Path('/proc/self/mountinfo').read_text().splitlines()]
-        if str(mount) not in mounts:
-            raise RuntimeError('Volume de backup não montado. Nenhum arquivo será salvo no disco temporário.')
+    if native and (not os.path.isabs(native) or Path(native).resolve() != mount):
+        raise RuntimeError('BACKUP_VOLUME_PATH diverge do volume montado pela Railway.')
+    if not mounted(mount):
+        raise RuntimeError('Volume de backup não montado. Nenhum arquivo será salvo no disco temporário.')
+    return mount
+
+
+def folder():
+    mount = mount_path()
     root = mount / 'horta-backups'
-    root.mkdir(mode=0o700, exist_ok=True)
-    root.chmod(0o700)
+    try:
+        if root.is_symlink():
+            raise RuntimeError('Diretório de backup não pode ser um link simbólico.')
+        root.mkdir(mode=0o700, exist_ok=True)
+        root.chmod(0o700)
+        with tempfile.NamedTemporaryFile(dir=root):
+            pass
+    except OSError:
+        raise RuntimeError('Volume montado, mas o aplicativo não consegue gravar no diretório de backup.') from None
     return root
+
+
+def diagnostics():
+    import shutil
+    result = {'custom': bool(os.getenv('BACKUP_VOLUME_PATH', '').strip()),
+              'native': bool(os.getenv('RAILWAY_VOLUME_MOUNT_PATH', '').strip()),
+              'dump': bool(shutil.which('pg_dump')), 'restore': bool(shutil.which('pg_restore')),
+              'path': '', 'mounted': False, 'writable': False, 'free': None}
+    try:
+        mount = mount_path()
+        result.update(path=str(mount), mounted=True, free=shutil.disk_usage(mount).free)
+        folder()
+        result['writable'] = True
+    except (OSError, RuntimeError):
+        pass
+    return result
 
 
 def read_json(path, default):
@@ -78,8 +119,8 @@ def history(root):
     return sorted(rows, key=lambda item: item['completed'], reverse=True)
 
 
-def pg_env():
-    url = urlsplit(DATABASE_URL.replace('postgresql+psycopg2://', 'postgresql://', 1))
+def pg_env(database_url=None):
+    url = urlsplit((database_url or DATABASE_URL).replace('postgresql+psycopg2://', 'postgresql://', 1))
     if url.scheme not in ('postgresql', 'postgres') or not url.hostname or not url.path.lstrip('/'):
         raise RuntimeError('Backup exige um banco PostgreSQL configurado.')
     env = {k:v for k,v in os.environ.items() if not k.startswith('PG')}
