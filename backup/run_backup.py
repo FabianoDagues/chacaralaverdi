@@ -16,6 +16,22 @@ def required(name):
     return value
 
 
+def record_success(pg, key, sha, size):
+    # Executado somente depois de verificar integralmente a cópia externa.
+    import psycopg2
+    conn = psycopg2.connect(host=pg['PGHOST'], port=pg['PGPORT'], user=pg['PGUSER'],
+        password=pg['PGPASSWORD'], dbname=pg['PGDATABASE'], connect_timeout=20,
+        **({'sslmode': pg['PGSSLMODE']} if 'PGSSLMODE' in pg else {}),
+        **({'sslrootcert': pg['PGSSLROOTCERT']} if 'PGSSLROOTCERT' in pg else {}))
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute('INSERT INTO backup_runs (completed_at, object_key, sha256, size_bytes) VALUES (%s,%s,%s,%s)',
+                    (datetime.now(timezone.utc).replace(tzinfo=None), key, sha, size))
+    finally:
+        conn.close()
+
+
 def run():
     url=urlsplit(required('DATABASE_URL').replace('postgresql+psycopg2://','postgresql://',1))
     if url.scheme not in ('postgres','postgresql'):raise RuntimeError('Use PostgreSQL.')
@@ -49,6 +65,7 @@ def run():
         try:
             if obj['ContentLength']!=path.stat().st_size or digest(obj['Body'])!=sha:raise RuntimeError('Verificação da cópia remota falhou.')
         finally:obj['Body'].close()
+        record_success(pg, key, sha, path.stat().st_size)
         print('BACKUP_OK',stamp,'bytes='+str(path.stat().st_size),'sha256='+sha,flush=True)
     # Retenção deve ser configurada no bucket; este programa não remove backups.
 

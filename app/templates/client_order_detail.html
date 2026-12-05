@@ -27,7 +27,7 @@
   </div>
 </div>
 
-{% if not can_change %}<div class="alert warning no-print">O prazo de alteração deste pedido está encerrado. O relatório continua disponível para consulta e impressão.</div>{% endif %}
+{% if order.status in ['CONSIGNMENT_PENDING','CONSIGNMENT_CLOSED'] %}<div class="alert info">Entrega consignada registrada pela horta · {{ 'Fechada' if order.status=='CONSIGNMENT_CLOSED' else 'Pendente de apuração' }}. O total abaixo representa os produtos entregues; a cobrança é calculada no fechamento.</div>{% elif order.status=='CONSIGNMENT_SALE' %}<div class="alert info">Fechamento consignado: produtos efetivamente vendidos. Este documento não representa uma nova entrega.</div>{% elif not can_change %}<div class="alert warning no-print">O prazo de alteração deste pedido está encerrado. O relatório continua disponível para consulta e impressão.</div>{% endif %}
 {% if has_payment %}<div class="alert info no-print">Este pedido possui pagamento registrado e não pode ser excluído.</div>{% endif %}
 
 <section class="client-order-report">

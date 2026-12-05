@@ -5,7 +5,7 @@
 <label>Razão social / nome da matriz<input name="name" required maxlength="180"></label><label>CNPJ<input name="document" maxlength="30"></label>
 <label>Contato<input name="contact" maxlength="180"></label><label><input type="checkbox" name="active" checked> Ativa</label><button class="btn primary">Cadastrar matriz</button></form></details>
 {% for n in networks %}<section class="panel"><h2>{{ n.name }}</h2>
-<p><a href="/admin/pedidos-rede?network_id={{ n.id }}">Fazer pedido da rede</a> · <a href="/admin/relatorios/redes?network_id={{ n.id }}">Relatório da rede</a></p>
+<p><a href="/admin/consignacao/entregas?network_id={{ n.id }}">Lançar entrega consignada</a> · <a href="/admin/relatorios/redes?network_id={{ n.id }}">Relatório da rede</a></p>
 <ul>{% for nid,c in branches if nid==n.id %}<li><a href="/admin/clientes/{{ c.id }}/editar">{{ c.trade_name or c.company_name }}</a>{% if not c.is_active %} (inativa){% endif %}</li>{% else %}<li>Sem filiais vinculadas.</li>{% endfor %}</ul>
 <details><summary>Editar matriz</summary><form method="post"><input type="hidden" name="network_id" value="{{ n.id }}"><label>Nome<input name="name" value="{{ n.name }}" required maxlength="180"></label><label>CNPJ<input name="document" value="{{ n.document or '' }}" maxlength="30"></label><label>Contato<input name="contact" value="{{ n.contact or '' }}" maxlength="180"></label><label><input type="checkbox" name="active" {% if n.active %}checked{% endif %}> Ativa</label><button class="btn secondary">Salvar</button></form></details></section>{% endfor %}
 <a href="/admin/clientes/novo" class="btn primary">Cadastrar cliente / filial</a><p>Para vincular um cliente existente, abra Clientes → Editar → Matriz / rede. Não é necessário refazer seu cadastro.</p>

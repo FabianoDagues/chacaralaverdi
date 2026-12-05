@@ -1,6 +1,6 @@
 from datetime import datetime, date, timedelta
 from decimal import Decimal
-from sqlalchemy import String, Integer, Boolean, Date, DateTime, ForeignKey, Numeric, Text, UniqueConstraint, LargeBinary
+from sqlalchemy import String, Integer, BigInteger, Boolean, Date, DateTime, ForeignKey, Numeric, Text, UniqueConstraint, LargeBinary
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .db import Base
 
@@ -275,3 +275,36 @@ class TextImport(Base):
     delivery_date: Mapped[date] = mapped_column(Date)
     order_ids: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+# v4.14: novas tabelas, sem alterar ou converter registros anteriores.
+class ConsignmentDelivery(Base):
+    __tablename__ = 'consignment_deliveries'
+    order_id: Mapped[int] = mapped_column(ForeignKey('orders.id'), primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    network_id: Mapped[int] = mapped_column(ForeignKey('retail_networks.id'), index=True)
+    operator_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    token: Mapped[str] = mapped_column(String(80), unique=True)
+    settlement_id: Mapped[int | None] = mapped_column(ForeignKey('consignment_settlements.id'), nullable=True)
+
+
+class ConsignmentSettlement(Base):
+    __tablename__ = 'consignment_settlements'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey('companies.id'), index=True)
+    network_id: Mapped[int] = mapped_column(ForeignKey('retail_networks.id'), index=True)
+    operator_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    cutoff: Mapped[date] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(20), default='PREVIA')
+    snapshot: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class BackupRun(Base):
+    __tablename__ = 'backup_runs'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    completed_at: Mapped[datetime] = mapped_column(DateTime)
+    object_key: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str] = mapped_column(String(64))
+    size_bytes: Mapped[int] = mapped_column(BigInteger)

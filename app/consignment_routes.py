@@ -1,0 +1,358 @@
+"""Consignação: entregas, apuração única e fechamento atômico, sem converter dados legados."""
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import secrets
+from fastapi import APIRouter, Request, Depends, HTTPException
+from fastapi.responses import RedirectResponse
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload
+from itsdangerous import URLSafeSerializer, BadSignature
+from .db import get_db
+from .config import SECRET_KEY
+from .models import (RetailNetwork, ClientNetwork, Client, Product, Availability, Order, OrderItem,
+                     Receivable, ConsignmentDelivery, ConsignmentSettlement)
+from .network_logic import network_choices
+from .utils import today_local, tomorrow_local
+from .main import require_operator, templates, base_context, flash, reserved_by_product, client_block_reason, DELIVERY_STATUSES
+
+router = APIRouter()
+signer = URLSafeSerializer(SECRET_KEY, salt='consignment-v414')
+D = Decimal
+
+
+def packed(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def digest(value):
+    return hashlib.sha256(packed(value).encode()).hexdigest()
+
+
+def integer(raw):
+    try:
+        value = D(str(raw).strip().replace(',', '.'))
+    except (InvalidOperation, ValueError):
+        raise ValueError('Informe uma quantidade inteira em todos os produtos, inclusive zero quando não vendeu.')
+    if not value.is_finite() or value < 0 or value != value.to_integral_value() or value > 999999999:
+        raise ValueError('As quantidades devem ser inteiras, não negativas e dentro do limite.')
+    return int(value)
+
+
+def signed(raw, op, action):
+    try:
+        data = signer.loads(raw)
+        if data['company'] != op.company_id or data['operator'] != op.id or data['action'] != action:
+            raise ValueError()
+        return data
+    except (BadSignature, ValueError, KeyError, TypeError):
+        raise HTTPException(400, 'Formulário inválido. Reabra a tela e tente novamente.')
+
+
+def token(op, action, **values):
+    return signer.dumps(dict(company=op.company_id, operator=op.id, action=action, **values))
+
+
+def network_for(db, op, nid, lock=False):
+    q = select(RetailNetwork).where(RetailNetwork.id == nid, RetailNetwork.company_id == op.company_id)
+    if lock:
+        q = q.with_for_update()
+    n = db.scalar(q)
+    if not n:
+        raise HTTPException(404, 'Matriz não encontrada.')
+    return n
+
+
+def render(request, op, template, **values):
+    return templates.TemplateResponse(template, base_context(request, operator=op, **values))
+
+
+def delivery_screen(request, db, op, nid, branch_id, day, draft=None, error=None):
+    n = network_for(db, op, nid) if nid else None
+    branches = db.scalars(select(Client).join(ClientNetwork, ClientNetwork.client_id == Client.id).where(
+        Client.company_id == op.company_id, ClientNetwork.company_id == op.company_id,
+        ClientNetwork.network_id == nid).order_by(Client.company_name)).all() if n else []
+    client = next((c for c in branches if c.id == branch_id), None)
+    if branch_id and not client:
+        raise HTTPException(400, 'A filial não pertence à matriz selecionada.')
+    avail = db.scalars(select(Availability).join(Product).options(joinedload(Availability.product)).where(
+        Availability.company_id == op.company_id, Availability.sale_date == day,
+        Product.company_id == op.company_id, Product.is_active == True).order_by(Product.category, Product.name)).all() if client else []
+    reserved = reserved_by_product(db, op.company_id, day)
+    remaining = {a.product_id: max(D(a.stock_limit) - reserved.get(a.product_id, D(0)), D(0)) for a in avail if a.stock_limit is not None}
+    deliveries = db.scalars(select(Order).join(ConsignmentDelivery, ConsignmentDelivery.order_id == Order.id).where(
+        Order.company_id == op.company_id, ConsignmentDelivery.network_id == nid).order_by(Order.id.desc()).limit(30)).all() if n else []
+    return render(request, op, 'consignment_delivery.html', networks=network_choices(db, op.company_id), network=n,
+                  branches=branches, client=client, day=day, avail=avail, remaining=remaining, draft=draft or {}, error=error,
+                  deliveries=deliveries, token=token(op, 'delivery', network=nid, branch=branch_id, day=str(day), key=secrets.token_urlsafe(24)))
+
+
+@router.get('/admin/consignacao/entregas')
+def delivery_get(request: Request, network_id: int = 0, branch_id: int = 0, target: date | None = None, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    return delivery_screen(request, db, op, network_id, branch_id, target or tomorrow_local())
+
+
+@router.post('/admin/consignacao/entregas')
+async def delivery_post(request: Request, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    form = await request.form()
+    data = signed(form.get('token', ''), op, 'delivery')
+    day = date.fromisoformat(data['day']); nid = data['network']; cid = data['branch']
+    network = network_for(db, op, nid, lock=True)
+    previous = db.scalar(select(ConsignmentDelivery).where(ConsignmentDelivery.company_id == op.company_id, ConsignmentDelivery.token == data['key']))
+    if previous:
+        return RedirectResponse(f'/admin/pedidos/{previous.order_id}', 303)
+    def fail(message):
+        db.rollback()
+        response = delivery_screen(request, db, op, nid, cid, day, form, message)
+        response.status_code = 400
+        return response
+    if not network.active or day < today_local():
+        return fail('Matriz inativa ou data de entrega passada.')
+    # All delivery/settlement writes lock the matrix before clients/availability.
+    client = db.scalar(select(Client).join(ClientNetwork, ClientNetwork.client_id == Client.id).where(
+        Client.id == cid, Client.company_id == op.company_id, ClientNetwork.company_id == op.company_id,
+        ClientNetwork.network_id == nid).with_for_update(of=Client))
+    if not client:
+        return fail('Filial inválida para esta matriz.')
+    reason = client_block_reason(db, client)
+    if not client.is_active or reason:
+        return fail(reason or 'Filial inativa.')
+    avail = db.scalars(select(Availability).where(Availability.company_id == op.company_id, Availability.sale_date == day).order_by(Availability.id).with_for_update()).all()
+    if db.scalar(select(Order.id).where(Order.company_id == op.company_id, Order.client_id == cid, Order.delivery_date == day, Order.status.in_(DELIVERY_STATUSES))):
+        return fail('Esta filial já tem pedido ou entrega nessa data. Nenhum registro foi substituído.')
+    reserved = reserved_by_product(db, op.company_id, day)
+    valid_ids = {a.product_id for a in avail}
+    try:
+        for key, value in form.items():
+            if key.startswith('qty_') and integer(value or '0') and int(key[4:]) not in valid_ids:
+                raise ValueError('Um produto deixou de estar disponível. Recarregue a tela.')
+        items = []
+        for a in avail:
+            q = integer(form.get(f'qty_{a.product_id}', '0') or '0')
+            if not q:
+                continue
+            if not a.product.is_active or a.product.company_id != op.company_id:
+                raise ValueError(f'{a.product.name}: produto inativo.')
+            if a.stock_limit is not None and reserved.get(a.product_id, D(0)) + q > a.stock_limit:
+                raise ValueError(f'{a.product.name}: estoque insuficiente para a quantidade solicitada.')
+            price = D(a.price_override if a.price_override is not None else a.product.default_price)
+            if price < 0:
+                raise ValueError('O preço não pode ser negativo. Confira a disponibilidade.')
+            items.append((a.product_id, q, price, (price * q).quantize(D('.01'))))
+        if sum((i[3] for i in items), D(0)) > D('9999999999.99'):
+            raise ValueError('O total ultrapassa o limite monetário permitido.')
+        if not items:
+            raise ValueError('Informe pelo menos um produto.')
+    except (ValueError, InvalidOperation) as exc:
+        return fail(str(exc))
+    order = Order(company_id=op.company_id, client_id=cid, number='TMP-' + secrets.token_hex(12),
+                  delivery_date=day, status='CONSIGNMENT_PENDING', notes=(form.get('notes') or '').strip() or None,
+                  total=sum((i[3] for i in items), D(0)))
+    try:
+        db.add(order); db.flush(); order.number = f'CON-{day:%Y%m%d}-{order.id:05d}'
+        for pid, q, price, amount in items:
+            order.items.append(OrderItem(product_id=pid, quantity=q, unit_price=price, total=amount))
+        db.add(ConsignmentDelivery(order_id=order.id, company_id=op.company_id, network_id=nid, operator_id=op.id, token=data['key']))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return fail('Envio já processado ou dados alterados. Confira as entregas registradas antes de tentar novamente.')
+    flash(request, f'Entrega {order.number} registrada para {client.trade_name or client.company_name}. Escolha outra filial para continuar. Cobrança somente no fechamento.')
+    return RedirectResponse(f'/admin/consignacao/entregas?network_id={nid}&target={day}', 303)
+
+
+def pending(db, op, nid, cutoff):
+    orders = db.scalars(select(Order).options(joinedload(Order.client), joinedload(Order.items).joinedload(OrderItem.product)).join(
+        ConsignmentDelivery, ConsignmentDelivery.order_id == Order.id).where(
+        Order.company_id == op.company_id, ConsignmentDelivery.company_id == op.company_id,
+        ConsignmentDelivery.network_id == nid, ConsignmentDelivery.settlement_id.is_(None),
+        Order.status == 'CONSIGNMENT_PENDING', Order.delivery_date <= cutoff
+    ).order_by(Order.delivery_date, Order.id)).unique().all()
+    # Canonical persisted input: prices, quantities and original delivery IDs; no live names in fingerprint.
+    source = [[o.id, o.client_id, str(o.delivery_date), [[i.id, i.product_id, str(i.quantity), str(i.unit_price)] for i in sorted(o.items, key=lambda x: x.id)]] for o in orders]
+    groups = {}
+    for o in orders:
+        branch = groups.setdefault(o.client_id, dict(id=o.client_id, name=o.client.trade_name or o.client.company_name,
+                  document=o.client.document or '', products={}))
+        for i in o.items:
+            p = branch['products'].setdefault(i.product_id, dict(id=i.product_id, name=i.product.name, unit=i.product.unit, delivered=0, lots=[]))
+            p['delivered'] += int(i.quantity)
+            p['lots'].append(dict(order=o.id, item=i.id, number=o.number, day=str(o.delivery_date), quantity=int(i.quantity), price=str(i.unit_price)))
+    return orders, source, list(groups.values())
+
+
+@router.get('/admin/consignacao/apuracao')
+def count_get(request: Request, network_id: int = 0, cutoff: date | None = None, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    cutoff = cutoff or today_local()
+    if cutoff > today_local():
+        raise HTTPException(400, 'A apuração deve terminar hoje ou em data anterior.')
+    n = network_for(db, op, network_id) if network_id else None
+    orders, source, branches = pending(db, op, network_id, cutoff) if n else ([], [], [])
+    draft = db.scalar(select(ConsignmentSettlement).where(ConsignmentSettlement.company_id == op.company_id,
+        ConsignmentSettlement.network_id == network_id, ConsignmentSettlement.status == 'PREVIA')) if n else None
+    return render(request, op, 'consignment_count.html', networks=network_choices(db, op.company_id), network=n,
+                  cutoff=cutoff, branches=branches, pending_count=len(orders), draft=draft,
+                  token=token(op, 'count', network=network_id, cutoff=str(cutoff), fingerprint=digest(source)))
+
+
+@router.post('/admin/consignacao/apuracao')
+async def count_post(request: Request, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    form = await request.form(); data = signed(form.get('token', ''), op, 'count')
+    n = network_for(db, op, data['network'], lock=True)
+    draft = db.scalar(select(ConsignmentSettlement).where(ConsignmentSettlement.company_id == op.company_id,
+        ConsignmentSettlement.network_id == n.id, ConsignmentSettlement.status == 'PREVIA'))
+    if draft:
+        return RedirectResponse(f'/admin/consignacao/fechamentos/{draft.id}', 303)
+    cutoff = date.fromisoformat(data['cutoff'])
+    if cutoff > today_local():
+        raise HTTPException(400, 'Data de apuração inválida.')
+    orders, source, branches = pending(db, op, n.id, cutoff)
+    if digest(source) != data['fingerprint'] or not orders:
+        raise HTTPException(409, 'As entregas pendentes mudaram. Reabra a apuração antes de informar os vendidos.')
+    total = D(0)
+    try:
+        for branch in branches:
+            subtotal = D(0)
+            branch['products'] = list(branch['products'].values())
+            for p in branch['products']:
+                sold = integer(form.get(f'sold_{branch["id"]}_{p["id"]}', ''))
+                if sold > p['delivered']:
+                    raise ValueError(f'{branch["name"]} / {p["name"]}: vendido não pode ser maior que entregue.')
+                p['sold'] = sold; p['loss'] = p['delivered'] - sold
+                remaining = sold; amount = D(0)
+                for lot in p['lots']:
+                    lot['sold'] = min(remaining, lot['quantity']); remaining -= lot['sold']
+                    lot['loss'] = lot['quantity'] - lot['sold']
+                    value = (lot['sold'] * D(lot['price'])).quantize(D('.01'))
+                    lot['total'] = str(value); amount += value
+                p['total'] = str(amount); subtotal += amount
+            if subtotal > D('9999999999.99'):
+                raise ValueError('O total da filial ultrapassa o limite monetário permitido. Apure um período menor.')
+            branch['total'] = str(subtotal); total += subtotal
+    except ValueError as exc:
+        # Preserve entered values when validation fails.
+        _, _, refreshed = pending(db, op, n.id, cutoff)
+        response = render(request, op, 'consignment_count.html', error=str(exc), values=form, networks=network_choices(db,op.company_id), network=n, cutoff=cutoff, branches=refreshed, pending_count=len(orders), draft=None, token=form.get('token'))
+        response.status_code = 400
+        return response
+    snapshot = dict(matrix=n.name, document=n.document or '', source=source, branches=branches, total=str(total),
+                    first_day=str(orders[0].delivery_date), cutoff=str(cutoff), operator=op.name)
+    closing = ConsignmentSettlement(company_id=op.company_id, network_id=n.id, operator_id=op.id, cutoff=cutoff, snapshot=packed(snapshot))
+    db.add(closing); db.commit()
+    return RedirectResponse(f'/admin/consignacao/fechamentos/{closing.id}', 303)
+
+
+def settlement_for(db, op, sid):
+    s = db.scalar(select(ConsignmentSettlement).where(ConsignmentSettlement.id == sid, ConsignmentSettlement.company_id == op.company_id))
+    if not s:
+        raise HTTPException(404)
+    return s
+
+
+@router.get('/admin/consignacao/fechamentos')
+def closing_list(request: Request, network_id: int = 0, start: date | None = None, end: date | None = None, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    q = select(ConsignmentSettlement).where(ConsignmentSettlement.company_id == op.company_id)
+    if network_id:
+        network_for(db, op, network_id); q = q.where(ConsignmentSettlement.network_id == network_id)
+    if start:
+        q = q.where(ConsignmentSettlement.cutoff >= start)
+    if end:
+        q = q.where(ConsignmentSettlement.cutoff <= end)
+    if start and end and end < start:
+        raise HTTPException(400, 'Período inválido.')
+    rows = [(s, json.loads(s.snapshot)) for s in db.scalars(q.order_by(ConsignmentSettlement.id.desc())).all()]
+    return render(request, op, 'consignment_list.html', rows=rows, networks=network_choices(db, op.company_id), network_id=network_id, start=start, end=end)
+
+
+@router.get('/admin/consignacao/fechamentos/{sid}')
+def closing_detail(sid: int, request: Request, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    s = settlement_for(db, op, sid)
+    return render(request, op, 'consignment_closing.html', closing=s, report=json.loads(s.snapshot),
+                  token=token(op, 'close', settlement=s.id))
+
+
+@router.post('/admin/consignacao/fechamentos/{sid}/confirmar')
+async def closing_confirm(sid: int, request: Request, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    form = await request.form(); data = signed(form.get('token', ''), op, 'close')
+    if data['settlement'] != sid:
+        raise HTTPException(400)
+    initial = settlement_for(db, op, sid)
+    network_for(db, op, initial.network_id, lock=True)
+    # Refresh after acquiring the lock: concurrent confirmations must see FECHADO.
+    db.refresh(initial); s = initial
+    if s.status == 'FECHADO':
+        return RedirectResponse(f'/admin/consignacao/fechamentos/{sid}', 303)
+    if s.status != 'PREVIA':
+        raise HTTPException(409, 'Esta prévia foi descartada.')
+    report = json.loads(s.snapshot)
+    orders, source, _ = pending(db, op, s.network_id, s.cutoff)
+    if digest(source) != digest(report['source']):
+        raise HTTPException(409, 'As entregas mudaram após a apuração. Descarte a prévia e refaça a apuração. Nenhuma cobrança foi criada.')
+    for branch in report['branches']:
+        client = db.scalar(select(Client).where(Client.id == branch['id'], Client.company_id == op.company_id).with_for_update())
+        if not client:
+            raise HTTPException(409, 'Cadastro da filial não encontrado.')
+        amount = D(branch['total'])
+        if not any(p['sold'] for p in branch['products']):
+            continue
+        # A billing document per branch keeps the existing receivable/receipt flow intact.
+        sale = Order(company_id=op.company_id, client_id=client.id, number='TMP-' + secrets.token_hex(12),
+                     delivery_date=today_local(), status='CONSIGNMENT_SALE', total=amount,
+                     notes=f'Fechamento consignado {sid}. Entregas até {s.cutoff:%d/%m/%Y}. Não separar produtos novamente.')
+        db.add(sale); db.flush(); sale.number = f'FEC-{sid:05d}-{client.id:05d}'
+        for p in branch['products']:
+            for lot in p['lots']:
+                if lot['sold']:
+                    sale.items.append(OrderItem(product_id=p['id'], quantity=lot['sold'], unit_price=D(lot['price']), total=D(lot['total'])))
+        branch['billing_order_id'] = sale.id; branch['billing_number'] = sale.number
+        if amount > 0:
+            receivable = Receivable(company_id=op.company_id, order_id=sale.id, client_id=client.id,
+                due_date=today_local() + timedelta(days=client.payment_terms_days or 0), amount=amount, amount_paid=0,
+                status='PENDENTE', notes=f'Fechamento consignado {sid}')
+            db.add(receivable); db.flush(); branch['receivable_id'] = receivable.id
+    for o in orders:
+        o.status = 'CONSIGNMENT_CLOSED'
+        delivery = db.get(ConsignmentDelivery, o.id); delivery.settlement_id = s.id
+    s.status = 'FECHADO'; s.closed_at = datetime.utcnow(); report['closed_by'] = op.name
+    s.snapshot = packed(report)
+    db.commit()
+    flash(request, 'Fechamento confirmado. Cobranças geradas uma vez por filial, somente pelos produtos vendidos.')
+    return RedirectResponse(f'/admin/consignacao/fechamentos/{sid}', 303)
+
+
+@router.post('/admin/consignacao/fechamentos/{sid}/descartar')
+async def closing_discard(sid: int, request: Request, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    form = await request.form(); data = signed(form.get('token', ''), op, 'close')
+    if data['settlement'] != sid:
+        raise HTTPException(400)
+    s = settlement_for(db, op, sid); network_for(db, op, s.network_id, lock=True); db.refresh(s)
+    if s.status != 'PREVIA':
+        raise HTTPException(409, 'Só é possível descartar uma prévia ainda não confirmada.')
+    s.status = 'DESCARTADO'; db.commit()
+    return RedirectResponse(f'/admin/consignacao/apuracao?network_id={s.network_id}&cutoff={s.cutoff}', 303)

@@ -29,8 +29,14 @@ class BackupTests(unittest.TestCase):
             assert env['PGPASSWORD']=='password123'
             if args[0]=='pg_dump' and not fail:Path(args[-1]).write_bytes(b'PGDMP-test-data')
             return types.SimpleNamespace(returncode=1 if fail else 0)
-        with patch.dict(os.environ,{'DATABASE_URL':'postgresql://tester:password123@db/test','BACKUP_BUCKET':'test'},clear=True),patch.object(job.boto3,'client',return_value=s3),patch.object(job.subprocess,'run',side_effect=command):
-            job.run()
+        with patch.dict(os.environ,{'DATABASE_URL':'postgresql://tester:password123@db/test','BACKUP_BUCKET':'test'},clear=True),patch.object(job.boto3,'client',return_value=s3),patch.object(job.subprocess,'run',side_effect=command),patch.object(job,'record_success') as recorded:
+            try:
+                job.run()
+            except Exception:
+                recorded.assert_not_called()
+                raise
+            recorded.assert_called_once()
+            self.assertEqual(recorded.call_args.args[3],len(s3.data))
     def test_verified_upload(self):
         self.run_job(S3())
     def test_corrupt_remote_copy_fails(self):

@@ -1,3 +1,15 @@
+# Horta Pedidos v4.14 — consignação e menu
+
+Leia primeiro **GUIA_V4_14_CONSIGNACAO.md**. Esta versão substitui Pedido por rede e Importar pedidos por texto pelo fluxo Entregas → Informar vendidos → Fechamentos. Não converte nem apaga pedidos anteriores. Inclui a atualização visual do menu, versão junto ao operador e último backup confirmado.
+
+Os textos abaixo e os guias v4.11/v4.12 são histórico de versões anteriores. As duas telas antigas não estão mais disponíveis na v4.14.
+
+---
+
+# Horta Pedidos v4.13
+
+Menu interno reorganizado em Operação, Cadastros e financeiro, Relatórios e Administração; ícones vetoriais uniformes, indicação da página atual, menu com rolagem e rodapé fixo com operador e versão. Inclui a importação por texto e todas as funções da v4.12. Não requer mudança de banco adicional à v4.12.
+
 # Horta Pedidos v4.12
 
 Importação de pedidos por texto na retaguarda. Veja GUIA_IMPORTACAO_TEXTO_V4_12.md. Inclui as funções de matrizes e filiais da v4.11.

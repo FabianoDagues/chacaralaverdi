@@ -29,12 +29,15 @@ from .config import (
     WHATSAPP_ACCESS_TOKEN, WHATSAPP_TEMPLATE_NAME, WHATSAPP_TEMPLATE_LANG
 )
 from .network_logic import network_choices, client_network_id, validate_network, assign_network
+from .version import APP_VERSION
 from .db import Base, engine, SessionLocal, get_db
 from .models import (Company, User, Product, Client, Availability, Order, OrderItem, Receivable, PasswordResetToken,
-    Receipt, ReceiptItem, ReminderSettings, ReminderLog)
+    Receipt, ReceiptItem, ReminderSettings, ReminderLog, BackupRun, ConsignmentDelivery, ConsignmentSettlement)
 from .security import hash_password, verify_password, generate_reset_token, hash_token
 from .utils import now_local, today_local, tomorrow_local, brl, qty, parse_decimal, whatsapp_link
 from .pdf_reports import generate_romaneios_pdf
+
+DELIVERY_STATUSES = ('SUBMITTED', 'CONSIGNMENT_PENDING', 'CONSIGNMENT_CLOSED')
 
 BASE_DIR = Path(__file__).resolve().parent
 app = FastAPI(title=APP_NAME)
@@ -71,7 +74,7 @@ def reserved_by_product(db: Session, company_id: int, delivery_date: date, exclu
         .where(
             Order.company_id == company_id,
             Order.delivery_date == delivery_date,
-            Order.status == 'SUBMITTED',
+            Order.status.in_(DELIVERY_STATUSES),
         )
         .group_by(OrderItem.product_id)
     )
@@ -88,6 +91,7 @@ def base_context(request: Request, **kwargs):
     ctx = {
         'request': request,
         'app_name': APP_NAME,
+        'app_version': APP_VERSION,
         'operator': None,
         'client_session': None,
         'company': None,
@@ -96,6 +100,14 @@ def base_context(request: Request, **kwargs):
         'tomorrow': tomorrow_local(),
     }
     ctx.update(kwargs)
+    ctx['last_backup'] = None
+    if ctx.get('operator'):
+        with SessionLocal() as backup_db:
+            backup = backup_db.scalar(select(BackupRun).order_by(BackupRun.completed_at.desc()).limit(1))
+            if backup:
+                ctx['last_backup'] = backup.completed_at.replace(tzinfo=timezone.utc).astimezone(TZ)
+    ctx['backup_stale'] = not ctx['last_backup'] or now_local() - ctx['last_backup'] > timedelta(hours=26)
+
     if not ctx.get('company'):
         actor = ctx.get('operator') or ctx.get('client_session') or ctx.get('client')
         ctx['company'] = getattr(actor, 'company', None) if actor else None
@@ -390,7 +402,7 @@ def process_automatic_reminders_once():
                     Order.company_id == settings.company_id,
                     Order.client_id == client.id,
                     Order.delivery_date == target_date,
-                    Order.status == 'SUBMITTED',
+                    Order.status.in_(DELIVERY_STATUSES),
                 )) or 0
                 if has_order or client_block_reason(db, client):
                     continue
@@ -779,6 +791,9 @@ async def maintenance_reset(request: Request, db: Session = Depends(get_db)):
         return RedirectResponse('/admin/manutencao', 303)
 
     company_id = operator.company_id
+    if db.scalar(select(ConsignmentDelivery.order_id).where(ConsignmentDelivery.company_id==company_id).limit(1)) or db.scalar(select(ConsignmentSettlement.id).where(ConsignmentSettlement.company_id==company_id).limit(1)):
+        flash(request, 'A limpeza foi bloqueada porque existem registros de consignação. Nenhum dado foi apagado.', 'error')
+        return RedirectResponse('/admin/manutencao',303)
     receipt_ids = select(Receipt.id).where(Receipt.company_id == company_id)
     order_ids = select(Order.id).where(Order.company_id == company_id)
 
@@ -849,7 +864,7 @@ def admin_dashboard(request: Request, target: str | None = None, summary_date: d
     if not operator:
         return RedirectResponse('/login', 303)
     target_date = tomorrow_local()
-    orders = db.scalars(select(Order).options(joinedload(Order.client), joinedload(Order.items).joinedload(OrderItem.product)).where(Order.company_id == operator.company_id, Order.delivery_date == target_date, Order.status == 'SUBMITTED').order_by(Order.created_at)).unique().all()
+    orders = db.scalars(select(Order).options(joinedload(Order.client), joinedload(Order.items).joinedload(OrderItem.product)).where(Order.company_id == operator.company_id, Order.delivery_date == target_date, Order.status.in_(DELIVERY_STATUSES)).order_by(Order.created_at)).unique().all()
     active_clients = db.scalars(select(Client).where(Client.company_id == operator.company_id, Client.is_active == True).order_by(Client.company_name)).all()
     order_client_ids = {o.client_id for o in orders}
     missing = []
@@ -863,7 +878,7 @@ def admin_dashboard(request: Request, target: str | None = None, summary_date: d
         select(Product.name, Product.unit, func.sum(OrderItem.quantity), func.sum(OrderItem.total))
         .join(OrderItem.product)
         .join(OrderItem.order)
-        .where(Order.company_id == operator.company_id, Order.delivery_date == selected_summary_date, Order.status == 'SUBMITTED')
+        .where(Order.company_id == operator.company_id, Order.delivery_date == selected_summary_date, Order.status.in_(DELIVERY_STATUSES))
         .group_by(Product.id, Product.name, Product.unit)
         .order_by(func.sum(OrderItem.quantity).desc())
     ).all()
@@ -894,7 +909,7 @@ def harvest_summary_report(request: Request, target: str | None = None, print_mo
         .where(
             Order.company_id == operator.company_id,
             Order.delivery_date == target_date,
-            Order.status == 'SUBMITTED',
+            Order.status.in_(DELIVERY_STATUSES),
         )
         .group_by(Product.id, Product.name, Product.unit)
         .order_by(Product.name)
@@ -903,7 +918,7 @@ def harvest_summary_report(request: Request, target: str | None = None, print_mo
         select(func.count(Order.id)).where(
             Order.company_id == operator.company_id,
             Order.delivery_date == target_date,
-            Order.status == 'SUBMITTED',
+            Order.status.in_(DELIVERY_STATUSES),
         )
     ) or 0
     return templates.TemplateResponse(
@@ -1091,7 +1106,7 @@ async def availability_period_post(request: Request, db: Session = Depends(get_d
             .join(OrderItem, OrderItem.order_id == Order.id)
             .where(
                 Order.company_id == operator.company_id,
-                Order.status == 'SUBMITTED',
+                Order.status.in_(DELIVERY_STATUSES),
                 Order.delivery_date >= start_date,
                 Order.delivery_date <= end_date,
                 OrderItem.product_id.in_(controlled_ids),
@@ -1294,8 +1309,9 @@ def user_delete(user_id:int,request:Request,db:Session=Depends(get_db)):
     u=db.get(User,user_id)
     if u and u.company_id==operator.company_id:
         used=db.scalar(select(func.count(Receipt.id)).where(Receipt.operator_id==u.id)) or 0
+        used = used or db.scalar(select(ConsignmentDelivery.order_id).where(ConsignmentDelivery.operator_id==u.id).limit(1)) or db.scalar(select(ConsignmentSettlement.id).where(ConsignmentSettlement.operator_id==u.id).limit(1))
         if used:
-            u.is_active=False;db.commit();flash(request,'Operador possui histórico financeiro e foi desativado para preservar os recibos.')
+            u.is_active=False;db.commit();flash(request,'Operador possui histórico e foi desativado para preservá-lo.')
         else:
             db.delete(u);db.commit();flash(request,'Operador excluído.')
     return RedirectResponse('/admin/usuarios',303)
@@ -1461,13 +1477,13 @@ def order_detail(order_id:int,request:Request,db:Session=Depends(get_db)):
     if not operator:return RedirectResponse('/login',303)
     order=db.scalar(select(Order).options(joinedload(Order.client),joinedload(Order.items).joinedload(OrderItem.product)).where(Order.id==order_id, Order.company_id==operator.company_id))
     if not order:raise HTTPException(404)
-    return templates.TemplateResponse('order_detail.html',base_context(request,operator=operator,order=order,can_print=True))
+    return templates.TemplateResponse('order_detail.html',base_context(request,operator=operator,order=order,can_print=order.status!='CONSIGNMENT_SALE'))
 
 
 def print_days(db, company_id):
     today=today_local()
     rows=db.execute(select(Order.delivery_date,Order.confirmed_revision,func.count(Order.id))
-        .where(Order.company_id==company_id, Order.status=='SUBMITTED',
+        .where(Order.company_id==company_id, Order.status.in_(DELIVERY_STATUSES),
                Order.delivery_date.in_([today,today+timedelta(days=1)]),
                Order.confirmed_revision < Order.print_revision)
         .group_by(Order.delivery_date,Order.confirmed_revision)).all()
@@ -1520,6 +1536,8 @@ def order_romaneio(order_id:int,request:Request,db:Session=Depends(get_db)):
     if not operator:return RedirectResponse('/login',303)
     order=db.scalar(select(Order).options(joinedload(Order.client),joinedload(Order.items).joinedload(OrderItem.product)).where(Order.id==order_id, Order.company_id==operator.company_id))
     if not order:raise HTTPException(404)
+    if order.status=='CONSIGNMENT_SALE':
+        return RedirectResponse('/admin/consignacao/fechamentos',303)
     return print_view(request,operator,[order],f'Romaneio {order.number}',order.delivery_date)
 
 
@@ -1528,7 +1546,7 @@ def all_romaneios(request:Request,target:str|None=None,client_id:int|None=None,p
     operator=require_operator(request,db)
     if not operator:return RedirectResponse('/login',303)
     target_date=parse_date(target,tomorrow_local())
-    query=select(Order).options(joinedload(Order.client),joinedload(Order.items).joinedload(OrderItem.product)).where(Order.company_id==operator.company_id, Order.delivery_date==target_date,Order.status=='SUBMITTED').order_by(Order.client_id)
+    query=select(Order).options(joinedload(Order.client),joinedload(Order.items).joinedload(OrderItem.product)).where(Order.company_id==operator.company_id, Order.delivery_date==target_date,Order.status.in_(DELIVERY_STATUSES)).order_by(Order.client_id)
     if client_id:query=query.where(Order.client_id==client_id)
     if pending:query=query.where(Order.confirmed_revision<Order.print_revision)
     orders=db.scalars(query).unique().all()
@@ -1540,7 +1558,7 @@ def report_orders(request: Request, target: date | None = None, client_id: int =
     if not operator:return RedirectResponse('/login',303)
     day=target or today_local()
     clients=db.scalars(select(Client).where(Client.company_id==operator.company_id).order_by(Client.company_name)).all()
-    query=select(Order).options(joinedload(Order.client)).where(Order.company_id==operator.company_id, Order.delivery_date==day, Order.status=='SUBMITTED').order_by(Order.client_id)
+    query=select(Order).options(joinedload(Order.client)).where(Order.company_id==operator.company_id, Order.delivery_date==day, Order.status.in_(DELIVERY_STATUSES)).order_by(Order.client_id)
     if client_id:query=query.where(Order.client_id==client_id)
     return templates.TemplateResponse('report_orders.html',base_context(request, operator=operator, target=day, clients=clients, client_id=client_id, orders=db.scalars(query).all()))
 
@@ -1661,10 +1679,10 @@ def report_sales(request:Request,start:str|None=None,end:str|None=None,db:Sessio
     operator=require_operator(request,db)
     if not operator:return RedirectResponse('/login',303)
     s,e=period_bounds(start,end)
-    by_product=db.execute(select(Product.name,Product.unit,func.sum(OrderItem.quantity),func.sum(OrderItem.total)).join(OrderItem.product).join(OrderItem.order).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status=='SUBMITTED').group_by(Product.id,Product.name,Product.unit).order_by(func.sum(OrderItem.total).desc())).all()
-    by_client=db.execute(select(Client.company_name,func.count(Order.id),func.sum(Order.total)).join(Order.client).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status=='SUBMITTED').group_by(Client.id,Client.company_name).order_by(func.sum(Order.total).desc())).all()
-    detail=db.execute(select(Client.company_name,Product.name,Product.unit,func.sum(OrderItem.quantity),func.sum(OrderItem.total)).select_from(OrderItem).join(Order,OrderItem.order_id==Order.id).join(Client,Order.client_id==Client.id).join(Product,OrderItem.product_id==Product.id).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status=='SUBMITTED').group_by(Client.id,Client.company_name,Product.id,Product.name,Product.unit).order_by(Client.company_name,Product.name)).all()
-    total=db.scalar(select(func.coalesce(func.sum(Order.total),0)).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status=='SUBMITTED')) or 0
+    by_product=db.execute(select(Product.name,Product.unit,func.sum(OrderItem.quantity),func.sum(OrderItem.total)).join(OrderItem.product).join(OrderItem.order).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status.in_(('SUBMITTED', 'CONSIGNMENT_SALE'))).group_by(Product.id,Product.name,Product.unit).order_by(func.sum(OrderItem.total).desc())).all()
+    by_client=db.execute(select(Client.company_name,func.count(Order.id),func.sum(Order.total)).join(Order.client).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status.in_(('SUBMITTED', 'CONSIGNMENT_SALE'))).group_by(Client.id,Client.company_name).order_by(func.sum(Order.total).desc())).all()
+    detail=db.execute(select(Client.company_name,Product.name,Product.unit,func.sum(OrderItem.quantity),func.sum(OrderItem.total)).select_from(OrderItem).join(Order,OrderItem.order_id==Order.id).join(Client,Order.client_id==Client.id).join(Product,OrderItem.product_id==Product.id).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status.in_(('SUBMITTED', 'CONSIGNMENT_SALE'))).group_by(Client.id,Client.company_name,Product.id,Product.name,Product.unit).order_by(Client.company_name,Product.name)).all()
+    total=db.scalar(select(func.coalesce(func.sum(Order.total),0)).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status.in_(('SUBMITTED', 'CONSIGNMENT_SALE')))) or 0
     return templates.TemplateResponse('report_sales.html',base_context(request,operator=operator,start=s,end=e,by_product=by_product,by_client=by_client,detail=detail,total=total))
 
 
@@ -1686,7 +1704,7 @@ def report_bestsellers(request:Request,start:str|None=None,end:str|None=None,db:
     operator=require_operator(request,db)
     if not operator:return RedirectResponse('/login',303)
     s,e=period_bounds(start,end)
-    rows=db.execute(select(Product.name,Product.unit,func.sum(OrderItem.quantity),func.sum(OrderItem.total)).join(OrderItem.product).join(OrderItem.order).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status=='SUBMITTED').group_by(Product.id,Product.name,Product.unit).order_by(func.sum(OrderItem.quantity).desc())).all()
+    rows=db.execute(select(Product.name,Product.unit,func.sum(OrderItem.quantity),func.sum(OrderItem.total)).join(OrderItem.product).join(OrderItem.order).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status.in_(('SUBMITTED', 'CONSIGNMENT_SALE'))).group_by(Product.id,Product.name,Product.unit).order_by(func.sum(OrderItem.quantity).desc())).all()
     return templates.TemplateResponse('report_bestsellers.html',base_context(request,operator=operator,start=s,end=e,rows=rows,chart_labels=[r[0] for r in rows[:10]],chart_values=[float(r[2] or 0) for r in rows[:10]]))
 
 
@@ -1695,16 +1713,24 @@ def report_diagnostics(request:Request,start:str|None=None,end:str|None=None,db:
     operator=require_operator(request,db)
     if not operator:return RedirectResponse('/login',303)
     s,e=period_bounds(start,end)
-    orders=db.scalars(select(Order).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status=='SUBMITTED')).all()
+    orders=db.scalars(select(Order).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status.in_(('SUBMITTED', 'CONSIGNMENT_SALE')))).all()
     total=sum((Decimal(o.total or 0) for o in orders),Decimal('0'));avg=total/len(orders) if orders else Decimal('0')
-    daily=db.execute(select(Order.delivery_date,func.count(Order.id),func.sum(Order.total)).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status=='SUBMITTED').group_by(Order.delivery_date).order_by(Order.delivery_date)).all()
+    daily=db.execute(select(Order.delivery_date,func.count(Order.id),func.sum(Order.total)).where(Order.company_id==operator.company_id, Order.delivery_date.between(s,e),Order.status.in_(('SUBMITTED', 'CONSIGNMENT_SALE'))).group_by(Order.delivery_date).order_by(Order.delivery_date)).all()
     active_clients=db.scalars(select(Client).where(Client.company_id==operator.company_id, Client.is_active==True)).all();buyers=set(o.client_id for o in orders);inactive_period=[c for c in active_clients if c.id not in buyers]
     open_rec=db.scalars(select(Receivable).where(Receivable.company_id==operator.company_id, Receivable.status!='PAGO')).all();open_total=sum((receivable_outstanding(r) for r in open_rec),Decimal('0'))
     return templates.TemplateResponse('report_diagnostics.html',base_context(request,operator=operator,start=s,end=e,total=total,avg=avg,order_count=len(orders),daily=daily,inactive_period=inactive_period,open_total=open_total))
+
+
+@app.exception_handler(HTTPException)
+async def application_http_error(request: Request, exc: HTTPException):
+    if request.url.path.startswith('/admin/consignacao/') and exc.status_code in (400, 409):
+        return templates.TemplateResponse('consignment_error.html', {'request': request, 'message': str(exc.detail)}, status_code=exc.status_code)
+    from fastapi.exception_handlers import http_exception_handler
+    return await http_exception_handler(request, exc)
 
 # Retaguarda de redes; rotas independentes do portal do cliente.
 from .network_routes import router as network_router
 app.include_router(network_router)
 
-from .text_routes import router as text_router
-app.include_router(text_router)
+from .consignment_routes import router as consignment_router
+app.include_router(consignment_router)
