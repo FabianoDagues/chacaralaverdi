@@ -102,3 +102,9 @@
 .backup-status{margin-top:.6rem;font-size:.65rem!important;line-height:1.4;color:#c8dfce!important}.backup-status.backup-stale{color:#f4d49d!important}.consignment-table input{min-width:80px;max-width:130px}.consignment-print .branch-section{break-inside:avoid;margin-top:1.2rem}.consignment-print th,.consignment-print td{padding:.45rem}.consignment-kpis{display:flex;gap:1rem;flex-wrap:wrap}.consignment-kpis>div{padding:1rem;background:#edf6ee;border-radius:.6rem}.consignment-kpis strong{display:block;font-size:1.25rem}@media print{.consignment-print{font-size:11px}.consignment-print h1{font-size:20px}.consignment-print h2{font-size:16px}.consignment-print table{width:100%}.consignment-print thead{display:table-header-group}}
 
 .operator-sidebar .operator-nav{display:flex;flex-direction:column;gap:.16rem}.operator-nav>a,.operator-nav>.sidebar-section-title{flex-shrink:0}@media print{.consignment-print .table-wrap{overflow:visible}.consignment-print .branch-section{break-inside:auto}.consignment-print tr{break-inside:avoid}}
+
+/* Sugestão consultiva, sem mudar os controles do pedido. */
+.product-card .delivery-suggestion { color: #b42318; font-size: .87rem; margin: .45rem 0 .2rem; display: block; }
+.product-card .suggestion-basis { display: block; line-height: 1.45; color: #52645a; font-size: .76rem; }
+.loss-value { color: #b42318; font-weight: 600; }
+@media print { .loss-report .panel { break-inside: auto; } .loss-report tr { break-inside: avoid; } .loss-report thead { display: table-header-group; } .loss-report h2 { break-after: avoid; } }

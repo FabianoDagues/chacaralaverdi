@@ -16,6 +16,7 @@ from .config import SECRET_KEY
 from .models import (RetailNetwork, ClientNetwork, Client, Product, Availability, Order, OrderItem,
                      Receivable, ConsignmentDelivery, ConsignmentSettlement, OrderDeletionLog)
 from .network_logic import network_choices
+from .consignment_analysis import delivery_suggestions, losses_by_client, DAYS, INCREASE
 from .utils import today_local, tomorrow_local
 from .main import require_operator, templates, base_context, flash, reserved_by_product, client_block_reason, DELIVERY_STATUSES
 
@@ -117,7 +118,8 @@ def delivery_screen(request, db, op, nid, branch_id, day, draft=None, error=None
                 remaining[item.product_id] = item.quantity
     deliveries = db.scalars(select(Order).join(ConsignmentDelivery, ConsignmentDelivery.order_id == Order.id).where(
         Order.company_id == op.company_id, ConsignmentDelivery.network_id == nid).order_by(Order.id.desc()).limit(30)).all() if n else []
-    return render(request, op, 'consignment_delivery.html', networks=network_choices(db, op.company_id), network=n,
+    suggestions = delivery_suggestions(db, op.company_id, client.id, day, active_ids, today_local()) if client else {}
+    return render(request, op, 'consignment_delivery.html', suggestions=suggestions, suggestion_day=DAYS[day.weekday()], suggestion_increase=INCREASE[day.weekday()], networks=network_choices(db, op.company_id), network=n,
                   branches=branches, client=client, day=day, avail=avail, remaining=remaining, draft=draft or {}, error=error, existing=existing, editable=editable,
                   delete_token=token(op, "delete", order=existing.id, revision=existing.print_revision) if editable else None,
                   delivery_settlements={l.order_id:l.settlement_id for l in db.scalars(select(ConsignmentDelivery).where(ConsignmentDelivery.company_id==op.company_id, ConsignmentDelivery.network_id==nid)).all()} if n else {}, deliveries=deliveries, token=token(op, 'delivery', network=nid, branch=branch_id, day=str(day), key=secrets.token_urlsafe(24), order=existing.id if editable else None, revision=existing.print_revision if editable else None))
@@ -525,3 +527,24 @@ async def cleanup_post(sid:int,request:Request,db:Session=Depends(get_db)):
     db.commit()
     flash(request,'Teste cancelado: entregas retiradas dos totais e títulos excluídos. Histórico preservado.')
     return RedirectResponse(f'/admin/consignacao/fechamentos/{sid}',303)
+
+
+@router.get('/admin/relatorios/perdas')
+def loss_report(request: Request, start: date | None = None, end: date | None = None,
+                client_id: int = 0, network_id: int = 0, db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    end = end or today_local()
+    start = start or end - timedelta(days=min(29, (end - date.min).days))
+    if start > end:
+        raise HTTPException(400, 'Período inválido: a data inicial deve ser anterior ou igual à final.')
+    if network_id:
+        network_for(db, op, network_id)
+    clients = db.scalars(select(Client).where(Client.company_id == op.company_id).order_by(Client.company_name)).all()
+    if client_id and not any(c.id == client_id for c in clients):
+        raise HTTPException(404, 'Cliente não encontrado.')
+    groups = losses_by_client(db, op.company_id, start, end, client_id, network_id)
+    return render(request, op, 'report_losses.html', groups=groups, clients=clients,
+                  networks=network_choices(db, op.company_id), client_id=client_id, network_id=network_id,
+                  start=start, end=end, total_loss=sum((g['value'] for g in groups), D(0)))
