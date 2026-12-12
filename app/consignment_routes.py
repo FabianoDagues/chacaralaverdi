@@ -16,7 +16,7 @@ from .config import SECRET_KEY
 from .models import (RetailNetwork, ClientNetwork, Client, Product, Availability, Order, OrderItem,
                      Receivable, ConsignmentDelivery, ConsignmentSettlement, OrderDeletionLog)
 from .network_logic import network_choices
-from .consignment_analysis import delivery_suggestions, losses_by_client, DAYS, INCREASE
+from .consignment_analysis import delivery_suggestions, losses_by_client, DAYS, INCREASE, consignment_dashboard, dashboard_chart
 from .utils import today_local, tomorrow_local
 from .main import require_operator, templates, base_context, flash, reserved_by_product, client_block_reason, DELIVERY_STATUSES
 
@@ -529,7 +529,8 @@ async def cleanup_post(sid:int,request:Request,db:Session=Depends(get_db)):
     return RedirectResponse(f'/admin/consignacao/fechamentos/{sid}',303)
 
 
-@router.get('/admin/relatorios/perdas')
+@router.get('/admin/relatorios/perdas', include_in_schema=False)
+@router.get('/admin/consignacao/perdas')
 def loss_report(request: Request, start: date | None = None, end: date | None = None,
                 client_id: int = 0, network_id: int = 0, db: Session = Depends(get_db)):
     op = require_operator(request, db)
@@ -548,3 +549,26 @@ def loss_report(request: Request, start: date | None = None, end: date | None = 
     return render(request, op, 'report_losses.html', groups=groups, clients=clients,
                   networks=network_choices(db, op.company_id), client_id=client_id, network_id=network_id,
                   start=start, end=end, total_loss=sum((g['value'] for g in groups), D(0)))
+
+
+@router.get('/admin/consignacao/dashboard')
+def dashboard(request: Request, start: date | None = None, end: date | None = None,
+              client_id: int = 0, network_id: int = 0, grouping: str = 'auto', db: Session = Depends(get_db)):
+    op = require_operator(request, db)
+    if not op:
+        return RedirectResponse('/login', 303)
+    end = end or today_local()
+    start = start or end - timedelta(days=min(29, (end - date.min).days))
+    if start > end:
+        raise HTTPException(400, 'Período inválido: a data inicial deve ser anterior ou igual à final.')
+    if grouping not in ('auto','day','week','month'):
+        raise HTTPException(400, 'Agrupamento inválido.')
+    if network_id:
+        network_for(db, op, network_id)
+    clients = db.scalars(select(Client).where(Client.company_id == op.company_id).order_by(Client.company_name)).all()
+    if client_id and not any(c.id == client_id for c in clients):
+        raise HTTPException(404, 'Cliente não encontrado.')
+    data = consignment_dashboard(db, op.company_id, start, end, client_id, network_id, grouping)
+    return render(request, op, 'consignment_dashboard.html', data=data, chart=dashboard_chart(data['series']),
+                  clients=clients, networks=network_choices(db, op.company_id), client_id=client_id,
+                  network_id=network_id, start=start, end=end, grouping=grouping)

@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% block title %}Perdas por cliente{% endblock %}{% block content %}
 <div class="loss-report">
-<div class="page-head"><div><h1>Perdas por cliente</h1><p>Consignação · entregas, vendas e perdas dos fechamentos confirmados.</p></div></div>
-<form method="get" class="panel filter-row no-print">
+<div class="page-head"><div><h1>Perdas por cliente</h1><p>Consignação · entregas, vendas e perdas dos fechamentos confirmados.</p></div><a class="btn secondary no-print" href="/admin/consignacao/dashboard?start={{ start }}&amp;end={{ end }}&amp;network_id={{ network_id }}&amp;client_id={{ client_id }}">Dashboard da consignação</a></div>
+<form action="/admin/consignacao/perdas" method="get" class="panel filter-row no-print">
 <label>Data inicial do corte<input type="date" name="start" value="{{ start }}" required></label>
 <label>Data final do corte<input type="date" name="end" value="{{ end }}" required></label>
 <label>Matriz<select name="network_id"><option value="0">Todas</option>{% for n in networks %}<option value="{{ n.id }}" {% if network_id==n.id %}selected{% endif %}>{{ n.name }}</option>{% endfor %}</select></label>
